@@ -9,12 +9,15 @@ import (
 	"html/template"
 	"io/fs"
 	"log/slog"
+	"net"
 	"net/http"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
 
+	"github.com/DrSlifer/remora/internal/adguard"
 	"github.com/DrSlifer/remora/internal/store"
 )
 
@@ -36,6 +39,12 @@ type Status struct {
 	LastPoll       time.Time
 	PollErrors     uint64
 	Dropped        uint64
+	// MatchDeadline is how long a captured query waits for its AdGuard
+	// entry before it counts as not in AdGuard's log.
+	MatchDeadline time.Duration
+	// AdGuardIPs are AdGuard's addresses. Queries sent anywhere else get a
+	// "sent to" note.
+	AdGuardIPs []string
 }
 
 // Server is the HTTP handler.
@@ -61,7 +70,31 @@ func New(st Store, auth *Auth, status func() Status, log *slog.Logger) *Server {
 		"join":     strings.Join,
 		"answers":  answers,
 		"withq":    withQuery,
+		"agState":  agState,
+		"sentTo":   sentTo,
+		"reason":   adguard.ReasonText,
 		"rangeOpt": func() []string { return []string{"1h", "24h", "7d", "30d"} },
+		"resultOpts": func() []option {
+			return []option{
+				{Value: "", Label: "All results"},
+				{Value: store.StatusAllowed, Label: "Allowed"},
+				{Value: store.StatusBlocked, Label: "Blocked"},
+				{Value: store.StatusErrored, Label: "Errored"},
+				{Value: store.StatusNXDomain, Label: "NXDOMAIN", Group: "Errored, by kind"},
+				{Value: store.StatusServFail, Label: "SERVFAIL"},
+				{Value: store.StatusRefused, Label: "REFUSED"},
+				{Value: store.StatusNoAnswer, Label: "No answer", EndGroup: true},
+			}
+		},
+		"adguardOpts": func() []option {
+			return []option{
+				{Value: "", Label: "All"},
+				{Value: store.AdGuardMatched, Label: "Matched"},
+				{Value: store.AdGuardWaiting, Label: "Waiting for AdGuard"},
+				{Value: store.AdGuardMissing, Label: "Not in AdGuard"},
+				{Value: store.AdGuardOnly, Label: "AdGuard only"},
+			}
+		},
 	}
 	for _, page := range []string{"queries", "containers", "login"} {
 		s.tmpl[page] = template.Must(template.New("").Funcs(funcs).ParseFS(assets, "templates/layout.html", "templates/"+page+".html"))
@@ -116,17 +149,29 @@ type pageData struct {
 	Total    store.LabelStats
 }
 
+// option is one entry in a filter dropdown. Group opens an <optgroup>
+// before it; EndGroup closes one after it.
+type option struct {
+	Value, Label, Group string
+	EndGroup            bool
+}
+
 type filterView struct {
-	Label, Domain, Status, Range string
-	Live                         bool
+	Label, Domain, Status, AdGuard, Range string
+	Live                                  bool
+}
+
+func (s *Server) currentStatus() Status {
+	if s.status == nil {
+		return Status{}
+	}
+	return s.status()
 }
 
 func (s *Server) render(w http.ResponseWriter, page string, d pageData) {
 	d.Page = page
 	d.Auth = s.auth != nil
-	if s.status != nil {
-		d.Status = s.status()
-	}
+	d.Status = s.currentStatus()
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	if err := s.tmpl[page].ExecuteTemplate(w, "layout", d); err != nil {
 		s.log.Error("render", "page", page, "err", err)
@@ -135,23 +180,28 @@ func (s *Server) render(w http.ResponseWriter, page string, d pageData) {
 
 var ranges = map[string]time.Duration{"1h": time.Hour, "24h": 24 * time.Hour, "7d": 7 * 24 * time.Hour, "30d": 30 * 24 * time.Hour}
 
-func parseFilter(r *http.Request) (filterView, store.Filter) {
+func (s *Server) parseFilter(r *http.Request, st Status) (filterView, store.Filter) {
 	q := r.URL.Query()
 	fv := filterView{
-		Label:  q.Get("container"),
-		Domain: strings.TrimSpace(q.Get("domain")),
-		Status: q.Get("status"),
-		Range:  q.Get("range"),
-		Live:   q.Get("live") == "1",
+		Label:   q.Get("container"),
+		Domain:  strings.TrimSpace(q.Get("domain")),
+		Status:  q.Get("status"),
+		AdGuard: q.Get("adguard"),
+		Range:   q.Get("range"),
+		Live:    q.Get("live") == "1",
 	}
-	if fv.Status != "blocked" && fv.Status != "allowed" {
+	if !store.ValidStatus(fv.Status) {
 		fv.Status = ""
+	}
+	if !st.AdGuardEnabled || !store.ValidAdGuard(fv.AdGuard) {
+		fv.AdGuard = ""
 	}
 	if _, ok := ranges[fv.Range]; !ok {
 		fv.Range = "24h"
 	}
-	f := store.Filter{Label: fv.Label, Domain: fv.Domain, Status: fv.Status,
-		Since: time.Now().Add(-ranges[fv.Range]), Limit: 200}
+	now := time.Now()
+	f := store.Filter{Label: fv.Label, Domain: fv.Domain, Status: fv.Status, AdGuard: fv.AdGuard,
+		WaitingSince: now.Add(-st.MatchDeadline), Since: now.Add(-ranges[fv.Range]), Limit: 200}
 	if b, err := strconv.ParseInt(q.Get("before"), 10, 64); err == nil {
 		f.Before = b
 	}
@@ -159,7 +209,7 @@ func parseFilter(r *http.Request) (filterView, store.Filter) {
 }
 
 func (s *Server) queries(w http.ResponseWriter, r *http.Request) {
-	fv, f := parseFilter(r)
+	fv, f := s.parseFilter(r, s.currentStatus())
 	recs, err := s.store.Search(r.Context(), f)
 	if err != nil {
 		s.fail(w, err)
@@ -177,7 +227,7 @@ func (s *Server) queries(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) containers(w http.ResponseWriter, r *http.Request) {
-	fv, f := parseFilter(r)
+	fv, f := s.parseFilter(r, s.currentStatus())
 	stats, err := s.store.Labels(r.Context(), f.Since)
 	if err != nil {
 		s.fail(w, err)
@@ -209,13 +259,19 @@ type apiRecord struct {
 	Answers   []string  `json:"answers,omitempty"`
 	LatencyMs float64   `json:"latency_ms,omitempty"`
 	Blocked   bool      `json:"blocked"`
-	Reason    string    `json:"adguard_reason,omitempty"`
-	Rule      string    `json:"adguard_rule,omitempty"`
-	List      string    `json:"adguard_list,omitempty"`
+	// Matched is true when AdGuard's log has this query: a captured query
+	// matched to its AdGuard entry, or one only seen in AdGuard's log.
+	Matched    bool   `json:"adguard_matched"`
+	State      string `json:"adguard_status,omitempty"`
+	Reason     string `json:"adguard_reason,omitempty"`
+	ReasonText string `json:"adguard_reason_text,omitempty"`
+	Rule       string `json:"adguard_rule,omitempty"`
+	List       string `json:"adguard_list,omitempty"`
 }
 
 func (s *Server) apiQueries(w http.ResponseWriter, r *http.Request) {
-	_, f := parseFilter(r)
+	st := s.currentStatus()
+	_, f := s.parseFilter(r, st)
 	if n, err := strconv.Atoi(r.URL.Query().Get("limit")); err == nil {
 		f.Limit = n
 	}
@@ -226,12 +282,20 @@ func (s *Server) apiQueries(w http.ResponseWriter, r *http.Request) {
 	}
 	out := make([]apiRecord, 0, len(recs))
 	for _, rec := range recs {
-		out = append(out, apiRecord{
+		a := apiRecord{
 			ID: rec.ID, Time: rec.Time, Source: rec.Source, Container: rec.Label, Name: rec.Name, Type: rec.Type,
 			ClientIP: rec.ClientIP, Server: rec.Server, RCode: rec.RCode, Answers: rec.Answers,
 			LatencyMs: float64(rec.Latency.Microseconds()) / 1000, Blocked: rec.Blocked,
-			Reason: rec.AdGuard.Reason, Rule: rec.AdGuard.Rule, List: rec.AdGuard.List,
-		})
+			Matched: rec.Source == store.SourceAdGuard || rec.AdGuard.Matched,
+			Reason:  rec.AdGuard.Reason, Rule: rec.AdGuard.Rule, List: rec.AdGuard.List,
+		}
+		if rec.AdGuard.Reason != "" {
+			a.ReasonText = adguard.ReasonText(rec.AdGuard.Reason)
+		}
+		if st.AdGuardEnabled {
+			a.State = agState(rec, st.MatchDeadline)
+		}
+		out = append(out, a)
 	}
 	w.Header().Set("Content-Type", "application/json")
 	json.NewEncoder(w).Encode(out)
@@ -278,6 +342,37 @@ func safeNext(n string) string {
 		return "/"
 	}
 	return n
+}
+
+// agState says where a record stands with AdGuard's log: "adguard_only",
+// "matched", "waiting" (not matched yet, still inside the match deadline)
+// or "not_in_adguard".
+func agState(rec store.Record, deadline time.Duration) string {
+	switch {
+	case rec.Source == store.SourceAdGuard:
+		return "adguard_only"
+	case rec.AdGuard.Matched:
+		return "matched"
+	case time.Since(rec.Time) < deadline:
+		return "waiting"
+	}
+	return "not_in_adguard"
+}
+
+// sentTo returns the server's address when a query went somewhere other
+// than AdGuard, and "" otherwise or when AdGuard's address isn't known.
+func sentTo(server string, adguardIPs []string) string {
+	if server == "" || len(adguardIPs) == 0 {
+		return ""
+	}
+	host, _, err := net.SplitHostPort(server)
+	if err != nil {
+		host = server
+	}
+	if slices.Contains(adguardIPs, host) {
+		return ""
+	}
+	return host
 }
 
 // hue gives each container a stable colour.

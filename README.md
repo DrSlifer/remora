@@ -9,9 +9,9 @@ rewrites the source address, and labels each query with the container that
 sent it. If you run AdGuard Home, remora also reads its query log, so you can
 see which filter rule blocked each query.
 
-It makes no changes to the host: no iptables rules, no routes, no Docker
-daemon settings, and nothing in the DNS path. If remora stops, DNS keeps
-working.
+It sits outside the DNS path and adds no iptables rules or routes. If remora
+stops, DNS keeps working. It needs one Docker daemon setting, described under
+Install.
 
 ## How it works
 
@@ -29,6 +29,38 @@ working.
 - Queries are stored in SQLite in `/data` and pruned after 30 days.
 
 ## Install
+
+### First: give Docker an explicit DNS server
+
+Set Docker's default DNS server to your resolver, then restart Docker:
+
+```json
+{ "dns": ["192.168.1.2"] }
+```
+
+in `/etc/docker/daemon.json`, or the equivalent `--dns 192.168.1.2` dockerd
+flag. Without it remora sees no queries from containers on user-defined
+networks.
+
+Why: Docker's embedded resolver (`127.0.0.11`) forwards a container's queries
+in one of two ways. When the upstream server is inherited from the host's
+`/etc/resolv.conf`, `docker exec <container> cat /etc/resolv.conf` shows
+`ExtServers: [host(192.168.1.2)]`, and dockerd sends the query from the
+host's own network namespace. It never crosses a Docker bridge, so remora
+can't see which container asked. When the server comes from `daemon.json`
+(or a container's own `dns:` setting) it shows as `ExtServers:
+[192.168.1.2]`, and dockerd sends the query from inside the container's
+namespace, across the bridge, where remora sees the container's address.
+After restarting Docker, check a container's `/etc/resolv.conf`: it should
+show `ExtServers: [192.168.1.2]`.
+
+On Unraid the root filesystem lives in RAM, so an edit to
+`/etc/docker/daemon.json` is lost at reboot unless something re-applies it.
+
+Networks created with `internal: true` are unaffected: Docker won't resolve
+outside names for them in either setup.
+
+### The container
 
 See [`deploy/compose.yaml`](deploy/compose.yaml). The parts that matter:
 
@@ -70,6 +102,25 @@ don't route the usual way for a host-network container.
 | `REMORA_HOST_IPS` | auto | Addresses AdGuard sees for this host, comma separated. Auto-detect uses every non-Docker interface address. |
 | `REMORA_MATCH_WINDOW` | `2s` | Largest time difference for matching a query to an AdGuard entry, after clock offset. |
 
+## Reading the query log
+
+The Result column shows `allowed`, `blocked`, the DNS error code (for example
+`NXDOMAIN` or `SERVFAIL`), or `no answer` when nothing came back within 5
+seconds. Blocked wins: a query AdGuard blocks with NXDOMAIN shows as blocked.
+Hover the result to see AdGuard's reason in plain words.
+
+Under the result, when AdGuard is configured:
+
+- **waiting for AdGuard**: remora captured the query but hasn't found it in
+  AdGuard's log yet. It reads the log every `REMORA_ADGUARD_POLL` and keeps
+  looking for about 45 seconds with the default settings.
+- **not in AdGuard**: remora stopped looking and never found it. Usually the
+  query went to a different server.
+- **AdGuard only**: in AdGuard's log from this host, but not captured on a
+  bridge (the host itself or a host-network container).
+- **sent to 1.1.1.1**: the query went to a server other than the one in
+  `REMORA_ADGUARD_URL`.
+
 ## What remora can't see
 
 - **Containers behind a VPN container** (for example `network_mode: service:gluetun`).
@@ -83,9 +134,24 @@ don't route the usual way for a host-network container.
 
 ## API
 
-`GET /api/queries` returns the query log as JSON. It takes the same
-parameters as the UI (`container`, `domain`, `status`, `range`, `before`) plus
-`limit` (up to 1000). `GET /healthz` needs no login.
+`GET /api/queries` returns the query log as JSON, newest first. Parameters:
+
+| Parameter | Values |
+| --- | --- |
+| `container` | a label, as shown in the Container column |
+| `domain` | substring of the name |
+| `status` | `allowed`, `blocked`, `errored`, `nxdomain`, `servfail`, `refused`, `noanswer` |
+| `adguard` | `matched`, `waiting`, `missing`, `only` |
+| `range` | `1h`, `24h` (default), `7d`, `30d` |
+| `before` | a record ID, for paging |
+| `limit` | up to 1000 |
+
+Each record has `adguard_matched` (true when AdGuard's log has the query),
+`adguard_status` (`matched`, `waiting`, `not_in_adguard` or `adguard_only`;
+absent without AdGuard), AdGuard's raw `adguard_reason` and
+`adguard_reason_text` in plain words.
+
+`GET /healthz` needs no login.
 
 ## Development
 

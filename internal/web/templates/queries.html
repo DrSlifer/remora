@@ -12,13 +12,20 @@
     <span>Domain contains</span>
     <input type="search" name="domain" value="{{.Filter.Domain}}" placeholder="e.g. github.com" autocomplete="off">
   </label>
-  <fieldset class="seg">
-    <legend>Result</legend>
-    <div class="opts">
-    <label><input type="radio" name="status" value=""{{if eq .Filter.Status ""}} checked{{end}}><span>All</span></label>
-    <label><input type="radio" name="status" value="allowed"{{if eq .Filter.Status "allowed"}} checked{{end}}><span>Allowed</span></label>
-    <label><input type="radio" name="status" value="blocked"{{if eq .Filter.Status "blocked"}} checked{{end}}><span>Blocked</span></label></div>
-  </fieldset>
+  <label class="field">
+    <span>Result</span>
+    <select name="status">
+      {{range resultOpts}}{{if .Group}}<optgroup label="{{.Group}}">{{end}}<option value="{{.Value}}"{{if eq .Value $.Filter.Status}} selected{{end}}>{{.Label}}</option>{{if .EndGroup}}</optgroup>{{end}}{{end}}
+    </select>
+  </label>
+  {{if .Status.AdGuardEnabled}}
+  <label class="field">
+    <span>AdGuard</span>
+    <select name="adguard">
+      {{range adguardOpts}}<option value="{{.Value}}"{{if eq .Value $.Filter.AdGuard}} selected{{end}}>{{.Label}}</option>{{end}}
+    </select>
+  </label>
+  {{end}}
   <fieldset class="seg">
     <legend>Last</legend>
     <div class="opts">
@@ -45,12 +52,17 @@
       </td>
       <td class="ty">{{.Type}}</td>
       <td class="res">
-        {{if .Blocked}}<span class="tag blocked">blocked</span>
-        {{else if not .Answered}}<span class="tag none">no answer</span>
-        {{else if ne .RCode "NOERROR"}}<span class="tag rcode">{{.RCode}}</span>
-        {{else}}<span class="tag ok">allowed</span>{{end}}
-        {{if eq .Source "adguard"}}<span class="src" title="Seen only in AdGuard's log, not on a Docker bridge">AdGuard only</span>
-        {{else if not .AdGuard.Matched}}<span class="src" title="No matching AdGuard entry was found for this query">not in AdGuard</span>{{end}}
+        {{$why := ""}}{{if .AdGuard.Reason}}{{$why = reason .AdGuard.Reason}}{{end}}
+        {{if .Blocked}}<span class="tag blocked" title="{{$why}}">blocked</span>
+        {{else if not .Answered}}<span class="tag none" title="No reply within 5 seconds">no answer</span>
+        {{else if ne .RCode "NOERROR"}}<span class="tag rcode" title="{{$why}}">{{.RCode}}</span>
+        {{else}}<span class="tag ok" title="{{$why}}">allowed</span>{{end}}
+        {{if $.Status.AdGuardEnabled}}{{$ag := agState . $.Status.MatchDeadline}}
+          {{if eq $ag "adguard_only"}}<span class="src" title="Seen only in AdGuard's log, not on a Docker bridge">AdGuard only</span>
+          {{else if eq $ag "waiting"}}<span class="src wait" title="remora hasn't found this query in AdGuard's log yet; it keeps looking for a short while">waiting for AdGuard</span>
+          {{else if eq $ag "not_in_adguard"}}<span class="src" title="remora looked for this query in AdGuard's log and didn't find it">not in AdGuard</span>{{end}}
+        {{else if eq .Source "adguard"}}<span class="src">AdGuard only</span>{{end}}
+        {{with sentTo .Server $.Status.AdGuardIPs}}<span class="src off" title="This query went to a DNS server other than AdGuard">sent to {{.}}</span>{{end}}
       </td>
       <td class="num">{{ms .Latency}}</td>
     </tr>
@@ -60,7 +72,7 @@
 {{if .OlderURL}}<p class="more"><a href="{{.OlderURL}}">Show older queries</a></p>{{end}}
 {{else}}
 <div class="empty">
-  {{if or .Filter.Label .Filter.Domain .Filter.Status}}
+  {{if or .Filter.Label .Filter.Domain .Filter.Status .Filter.AdGuard}}
     <p>No queries match these filters in the last {{.Filter.Range}}.</p>
     <p><a href="/?range={{.Filter.Range}}">Clear filters</a></p>
   {{else}}

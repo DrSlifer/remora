@@ -98,6 +98,8 @@ td { padding: 7px 10px; border-bottom: 1px solid var(--rule); vertical-align: to
 .tag.blocked { color: var(--coral); background: var(--coral-bg); }
 .tag.rcode, .tag.none { color: var(--amber); padding-left: 0; }
 .src { display: block; font-size: 0.75rem; color: var(--muted); margin-top: 2px; }
+.src.wait { font-style: italic; }
+.src.off { color: var(--ink); }
 .is-blocked .dom .name { color: var(--coral); }
 .more { text-align: center; margin: 18px 0; }
 

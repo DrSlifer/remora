@@ -14,7 +14,9 @@ time a query reaches AdGuard.
 Constraints:
 
 - Containers do not get LAN IPs.
-- No changes to the Unraid host: no iptables rules, routes, or daemon config.
+- No changes to the Unraid host: no iptables rules or routes. One exception,
+  found in production and accepted: Docker's `"dns"` daemon setting (see
+  "Docker's DNS forwarding" below).
 - AdGuard's own config is not changed in v1.
 
 ## Approach
@@ -50,8 +52,48 @@ Rejected alternatives:
   today).
 - Store queries in SQLite in remora's appdata folder. Prune entries older
   than 30 days (configurable).
-- Web UI: query log filterable by container, domain and allowed/blocked;
-  per-container top domains and query counts.
+- Web UI: query log filterable by container, domain, result (allowed,
+  blocked, errored, or one error kind: NXDOMAIN, SERVFAIL, REFUSED, no answer)
+  and AdGuard match (matched, waiting, not in AdGuard, AdGuard only);
+  per-container top domains and query counts. Blocked wins over errored.
+- A captured query AdGuard hasn't matched yet shows "waiting for AdGuard"
+  until the correlator's deadline (`Hold + 2 × poll + overlap`, 45 s by
+  default), then "not in AdGuard". Queries sent to a server other than
+  AdGuard's address show "sent to <server>".
+
+## Docker's DNS forwarding
+
+Found after the first Unraid deployment captured nothing (2026-12-17).
+Docker 29's embedded resolver forwards in one of two ways, shown in each
+container's `/etc/resolv.conf` comment:
+
+- `ExtServers: [host(10.0.1.2)]`: the upstream was inherited from the host's
+  `/etc/resolv.conf`. dockerd sends the query from the host's network
+  namespace, so it leaves `bond0` as `10.0.1.10` without crossing a bridge.
+- `ExtServers: [10.0.1.2]`: the upstream came from `daemon.json` `"dns"` or a
+  container's `dns:`. dockerd sends from the container's namespace, across
+  the bridge, with the container's address.
+
+The first spike used `--dns`, so it only tested the second path. Fix chosen:
+`"dns": ["10.0.1.2"]` in `daemon.json`. Rejected: per-container `dns:`
+(too many containers), capturing inside every container's namespace (needs
+`SYS_ADMIN` and the netns mounts), eBPF, and sidecars joined with
+`--net container:` (needs Docker API write access).
+
+Networks with `internal: true` can't resolve outside names in any setup
+(Docker 26+, the CVE-2024-29018 fix), so the change doesn't affect them.
+
+## Release 2 (planned): host-network containers
+
+Queries from host-network containers leave the host's own namespace with the
+host's address, so the packet can't name the container. Plan: capture
+outgoing port 53 packets on the uplink, ask the kernel which socket sent each
+one (sock_diag, `INET_DIAG_CGROUP_ID`), and map the cgroup to a container ID
+through a read-only mount of the host's `/sys/fs/cgroup`. Sockets found in a
+non-container cgroup are `unraid-host`; sockets already closed are
+`host-unknown`. Uplink copies of bridge queries (after NAT) must be skipped.
+Needs cgroup v2 on Unraid, which is not yet confirmed. See
+`spike-results.md`.
 
 ## Deployment
 

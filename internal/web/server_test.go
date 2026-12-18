@@ -131,3 +131,64 @@ func TestSafeNext(t *testing.T) {
 		}
 	}
 }
+
+func TestAdGuardStatesAndSentTo(t *testing.T) {
+	now := time.Now()
+	st := fakeStore{recs: []store.Record{
+		{ID: 4, Time: now, Source: store.SourceCapture, Label: "syncthing", Name: "fresh.example", Type: "A",
+			Server: "10.0.1.2:53", Answered: true, RCode: "NOERROR"},
+		{ID: 3, Time: now.Add(-5 * time.Minute), Source: store.SourceCapture, Label: "syncthing", Name: "old.example", Type: "A",
+			Server: "1.1.1.1:53", Answered: true, RCode: "NXDOMAIN"},
+		{ID: 2, Time: now.Add(-5 * time.Minute), Source: store.SourceCapture, Label: "sonarr", Name: "ok.example", Type: "A",
+			Server: "10.0.1.2:53", Answered: true, RCode: "NOERROR",
+			AdGuard: store.AdGuardInfo{Matched: true, Reason: "NotFilteredNotFound"}},
+	}}
+	status := Status{AdGuardEnabled: true, LastPoll: now, MatchDeadline: 45 * time.Second, AdGuardIPs: []string{"10.0.1.2"}}
+	s := New(st, nil, func() Status { return status }, slog.New(slog.NewTextHandler(io.Discard, nil)))
+
+	body := get(t, s, "/").Body.String()
+	for _, want := range []string{"waiting for AdGuard", "not in AdGuard", "sent to 1.1.1.1", `title="allowed, no rule matched"`,
+		`<option value="nxdomain"`, `name="adguard"`} {
+		if !strings.Contains(body, want) {
+			t.Errorf("page lacks %q", want)
+		}
+	}
+	if strings.Count(body, "sent to") != 1 || strings.Count(body, "not in AdGuard</span>") != 1 {
+		t.Errorf("wrong number of notes:\n%s", body)
+	}
+
+	api := get(t, s, "/api/queries").Body.String()
+	for _, want := range []string{`"adguard_status":"waiting"`, `"adguard_status":"not_in_adguard"`,
+		`"adguard_status":"matched"`, `"adguard_matched":true`, `"adguard_reason_text":"allowed, no rule matched"`} {
+		if !strings.Contains(api, want) {
+			t.Errorf("api lacks %s:\n%s", want, api)
+		}
+	}
+
+	// Without AdGuard there is no AdGuard filter and no AdGuard notes.
+	status = Status{}
+	body = get(t, s, "/?adguard=missing").Body.String()
+	if strings.Contains(body, "AdGuard</span>") || strings.Contains(body, `name="adguard"`) || strings.Contains(body, "sent to") {
+		t.Errorf("AdGuard UI shown with AdGuard disabled:\n%s", body)
+	}
+}
+
+func TestParseFilter(t *testing.T) {
+	s := newTestServer(nil)
+	st := Status{AdGuardEnabled: true, MatchDeadline: 45 * time.Second}
+	_, f := s.parseFilter(httptest.NewRequest("GET", "/?status=nxdomain&adguard=waiting", nil), st)
+	if f.Status != store.StatusNXDomain || f.AdGuard != store.AdGuardWaiting {
+		t.Fatalf("filter = %+v", f)
+	}
+	if d := time.Since(f.WaitingSince); d < 44*time.Second || d > 46*time.Second {
+		t.Fatalf("WaitingSince %v ago", d)
+	}
+	_, f = s.parseFilter(httptest.NewRequest("GET", "/?status=bogus&adguard=bogus", nil), st)
+	if f.Status != "" || f.AdGuard != "" {
+		t.Fatalf("bogus values kept: %+v", f)
+	}
+	_, f = s.parseFilter(httptest.NewRequest("GET", "/?adguard=missing", nil), Status{})
+	if f.AdGuard != "" {
+		t.Fatal("AdGuard filter applied with AdGuard disabled")
+	}
+}

@@ -180,14 +180,63 @@ func (s *Store) SetMeta(ctx context.Context, key, value string) error {
 	return err
 }
 
+// Result filters. Blocked wins over everything else, so a query AdGuard
+// blocked with NXDOMAIN counts as blocked, not errored.
+const (
+	StatusAllowed  = "allowed" // answered NOERROR, not blocked
+	StatusBlocked  = "blocked"
+	StatusErrored  = "errored" // any error code or no answer
+	StatusNXDomain = "nxdomain"
+	StatusServFail = "servfail"
+	StatusRefused  = "refused"
+	StatusNoAnswer = "noanswer"
+)
+
+// AdGuard match filters.
+const (
+	AdGuardMatched = "matched" // captured and found in AdGuard's log
+	AdGuardWaiting = "waiting" // captured, AdGuard's log not matched yet
+	AdGuardMissing = "missing" // captured, never found in AdGuard's log
+	AdGuardOnly    = "only"    // only seen in AdGuard's log
+)
+
+// statusSQL maps each result filter to its WHERE clause.
+var statusSQL = map[string]string{
+	StatusAllowed:  "blocked = 0 AND answered = 1 AND rcode = 'NOERROR'",
+	StatusBlocked:  "blocked = 1",
+	StatusErrored:  "blocked = 0 AND (answered = 0 OR rcode <> 'NOERROR')",
+	StatusNXDomain: "blocked = 0 AND answered = 1 AND rcode = 'NXDOMAIN'",
+	StatusServFail: "blocked = 0 AND answered = 1 AND rcode = 'SERVFAIL'",
+	StatusRefused:  "blocked = 0 AND answered = 1 AND rcode = 'REFUSED'",
+	StatusNoAnswer: "blocked = 0 AND answered = 0",
+}
+
+// ValidStatus reports whether s is a known result filter.
+func ValidStatus(s string) bool { _, ok := statusSQL[s]; return ok }
+
+// ValidAdGuard reports whether s is a known AdGuard match filter.
+func ValidAdGuard(s string) bool {
+	switch s {
+	case AdGuardMatched, AdGuardWaiting, AdGuardMissing, AdGuardOnly:
+		return true
+	}
+	return false
+}
+
 // Filter selects records.
 type Filter struct {
 	Label  string // exact label; "" for all
 	Domain string // substring of the name; "" for all
-	Status string // "", "blocked" or "allowed"
-	Since  time.Time
-	Before int64 // only records with ID below this; 0 for none
-	Limit  int
+	Status string // "" or one of the Status* values
+	// AdGuard is "" or one of the AdGuard* values.
+	AdGuard string
+	// WaitingSince is when a captured query that AdGuard hasn't matched yet
+	// stops counting as "waiting" and starts counting as "not in AdGuard".
+	// Captures newer than this are still waiting.
+	WaitingSince time.Time
+	Since        time.Time
+	Before       int64 // only records with ID below this; 0 for none
+	Limit        int
 }
 
 // Search returns records newest first.
@@ -202,11 +251,20 @@ func (s *Store) Search(ctx context.Context, f Filter) ([]Record, error) {
 		where = append(where, "qname LIKE ? ESCAPE '\\'")
 		args = append(args, "%"+likeEscape(strings.ToLower(f.Domain))+"%")
 	}
-	switch f.Status {
-	case "blocked":
-		where = append(where, "blocked = 1")
-	case "allowed":
-		where = append(where, "blocked = 0")
+	if c, ok := statusSQL[f.Status]; ok {
+		where = append(where, c)
+	}
+	switch f.AdGuard {
+	case AdGuardMatched:
+		where = append(where, "source = 'capture' AND ag_matched = 1")
+	case AdGuardWaiting:
+		where = append(where, "source = 'capture' AND ag_matched = 0 AND ts >= ?")
+		args = append(args, f.WaitingSince.UnixNano())
+	case AdGuardMissing:
+		where = append(where, "source = 'capture' AND ag_matched = 0 AND ts < ?")
+		args = append(args, f.WaitingSince.UnixNano())
+	case AdGuardOnly:
+		where = append(where, "source = 'adguard'")
 	}
 	if !f.Since.IsZero() {
 		where = append(where, "ts >= ?")

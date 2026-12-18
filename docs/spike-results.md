@@ -4,7 +4,12 @@ Run on the desktop: Docker 29.10.2, AdGuard Home v1.0.2 in a throwaway
 container. Test clients were Alpine containers on three user-defined bridge
 networks with `--dns 172.17.0.1`, where AdGuard's port 53 was published. So
 their queries went through Docker's embedded resolver and NAT before reaching
-AdGuard, as on Unraid. Everything was removed afterwards.
+AdGuard. Everything was removed afterwards.
+
+Correction found in production: `--dns` makes Docker forward from the
+container's namespace. Without it (upstream inherited from the host) Docker
+forwards from the host's namespace and nothing crosses a bridge. See
+"Docker's DNS forwarding" in `design.md`.
 
 ## Capture
 
@@ -72,3 +77,45 @@ Variant A is the v1 privilege model. remora starts as root, opens the capture
 socket, joins the Docker socket's group, drops to `PUID`/`PGID`, and then holds
 no capabilities at all. It needs `NET_RAW`, `SETUID` and `SETGID` at start,
 all three in Docker's default set.
+
+# Host-network attribution spike (2026-12-18)
+
+Run on the desktop: Docker 29.10.2, systemd cgroup driver, cgroup v2. A Go
+program in a `--network host --cap-drop ALL --cap-add NET_RAW` container read
+outgoing DNS with `AF_PACKET` and, for each query, asked the kernel for the
+sending socket with a sock_diag request, reading `INET_DIAG_CGROUP_ID`.
+Clients were host-network containers querying unique names against a local
+test DNS server on a bridge. No wrong-container attributions in any run.
+
+Correctly attributed queries, 2000 per client:
+
+| Client | ~1 ms server | 25 µs server |
+| --- | --- | --- |
+| glibc `getent ahosts` | 100% | 99.0–99.3% |
+| musl `getent ahosts` | 100% | 99.2–99.3% |
+| Python asyncio `getaddrinfo`, 1000 concurrent | 100% | 90.9–96.2% |
+| Go resolver, sequential | 99.8% | 98.1–99.2% |
+| Go resolver, 16 concurrent | 99.4% | 42.8–78.5% |
+
+All clients reached 100% against a 20 ms server. The ranges cover one or
+four `PACKET_FANOUT_HASH` capture sockets; four helps under bursts.
+
+- Misses: the client had already closed its socket by the time the packet
+  was read. The lookup itself takes about 5 µs; the delay is the packet
+  waiting in the capture queue.
+- The lookup needs no capability: it works after dropping to uid 65534.
+- UDP gotcha: `udp_dump_one` treats `idiag_src`/`idiag_sport` as the remote
+  end. Ask with src = server:53 and dst = local address and port, and check
+  the returned port, or a different socket bound to port 53 comes back.
+- TCP: look up on the SYN. A client that closes first leaves a TIME_WAIT
+  socket with no cgroup ID.
+- Unconnected UDP sockets (musl) are still found.
+- cgroup ID to path: the ID is the inode of the cgroup2 directory. remora's
+  private cgroup namespace shows one directory, so 0 of 1200 resolved. A
+  read-only mount of the host's `/sys/fs/cgroup`, or `--cgroupns host`,
+  works. Paths look like `/system.slice/docker-<id>.scope` (systemd driver)
+  or `/docker/<id>` (cgroupfs driver); match 64 hex characters.
+- sock_diag destroy notifications need no capability but carry no cgroup ID,
+  so they can't recover misses.
+- Not tested: c-ares (used by Home Assistant's aiohttp), IPv6, capture on a
+  physical NIC, cgroup v1 hosts.

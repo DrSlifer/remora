@@ -350,7 +350,7 @@ func (c *Correlator) sweep(ctx context.Context, now time.Time) {
 
 	// Captures that AdGuard never logged (another resolver, or AdGuard down)
 	// stay stored without a verdict.
-	expire := c.Hold + 2*c.PollInterval + c.Overlap
+	expire := c.MatchDeadline()
 	for k, ps := range c.pending {
 		ps = slices.DeleteFunc(ps, func(p *pendingCapture) bool { return p.matched || now.Sub(p.added) > expire })
 		if len(ps) == 0 {
@@ -363,6 +363,12 @@ func (c *Correlator) sweep(ctx context.Context, now time.Time) {
 
 // recordOffset tracks the clock difference between AdGuard and this host so
 // the match window stays centred when the clocks disagree.
+// MatchDeadline is how long a captured query waits for its AdGuard entry.
+// After that it is stored as not in AdGuard's log.
+func (c *Correlator) MatchDeadline() time.Duration {
+	return c.Hold + 2*c.PollInterval + c.Overlap
+}
+
 func (c *Correlator) recordOffset(d time.Duration) {
 	c.offsetMu.Lock()
 	defer c.offsetMu.Unlock()

@@ -2,6 +2,8 @@ package store
 
 import (
 	"context"
+	"slices"
+	"strings"
 	"testing"
 	"time"
 )
@@ -84,5 +86,66 @@ func TestStoreRoundTrip(t *testing.T) {
 	}
 	if v, _ := s.GetMeta(ctx, "k"); v != "v2" {
 		t.Fatalf("meta = %q", v)
+	}
+}
+
+func TestResultAndAdGuardFilters(t *testing.T) {
+	s, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	ctx := context.Background()
+	now := time.Now()
+	old := now.Add(-5 * time.Minute)
+	recs := []Record{
+		{Label: "ok", Time: old, Source: SourceCapture, Answered: true, RCode: "NOERROR", AdGuard: AdGuardInfo{Matched: true}},
+		{Label: "nx", Time: old, Source: SourceCapture, Answered: true, RCode: "NXDOMAIN"},
+		{Label: "sf", Time: now, Source: SourceCapture, Answered: true, RCode: "SERVFAIL"},
+		{Label: "rf", Time: now, Source: SourceAdGuard, Answered: true, RCode: "REFUSED"},
+		{Label: "none", Time: now, Source: SourceCapture},
+		{Label: "fe", Time: old, Source: SourceCapture, Answered: true, RCode: "FORMERR"},
+		// Blocked with NXDOMAIN (AdGuard's NXDOMAIN blocking mode) is blocked, not errored.
+		{Label: "blk", Time: old, Source: SourceCapture, Answered: true, RCode: "NXDOMAIN", Blocked: true, AdGuard: AdGuardInfo{Matched: true}},
+	}
+	for _, r := range recs {
+		r.Name, r.Type = "x.example", "A"
+		if _, err := s.Insert(ctx, r); err != nil {
+			t.Fatal(err)
+		}
+	}
+	labels := func(f Filter) string {
+		got, err := s.Search(ctx, f)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var l []string
+		for _, r := range got {
+			l = append(l, r.Label)
+		}
+		slices.Sort(l)
+		return strings.Join(l, ",")
+	}
+	cutoff := now.Add(-time.Minute)
+	for _, tc := range []struct {
+		f    Filter
+		want string
+	}{
+		{Filter{Status: StatusAllowed}, "ok"},
+		{Filter{Status: StatusBlocked}, "blk"},
+		{Filter{Status: StatusErrored}, "fe,none,nx,rf,sf"},
+		{Filter{Status: StatusNXDomain}, "nx"},
+		{Filter{Status: StatusServFail}, "sf"},
+		{Filter{Status: StatusRefused}, "rf"},
+		{Filter{Status: StatusNoAnswer}, "none"},
+		{Filter{AdGuard: AdGuardMatched}, "blk,ok"},
+		{Filter{AdGuard: AdGuardOnly}, "rf"},
+		{Filter{AdGuard: AdGuardWaiting, WaitingSince: cutoff}, "none,sf"},
+		{Filter{AdGuard: AdGuardMissing, WaitingSince: cutoff}, "fe,nx"},
+		{Filter{Status: StatusErrored, AdGuard: AdGuardMissing, WaitingSince: cutoff}, "fe,nx"},
+	} {
+		if got := labels(tc.f); got != tc.want {
+			t.Errorf("%+v: got %s, want %s", tc.f, got, tc.want)
+		}
 	}
 }

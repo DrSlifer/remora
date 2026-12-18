@@ -1,4 +1,7 @@
 # remora on Unraid. Before the first start:
+#   - give Docker an explicit DNS server ("dns": ["10.0.1.2"] in daemon.json,
+#     then restart Docker). Without it remora sees no
+#     container queries; the README explains why.
 #   - set REMORA_PASSWORD (or use REMORA_PASSWORD_FILE)
 #   - create an AdGuard Home user for remora and fill in the REMORA_ADGUARD_* values
 #   - set TZ to your time zone

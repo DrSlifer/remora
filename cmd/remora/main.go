@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/http"
 	"net/netip"
+	"net/url"
 	"os"
 	"os/signal"
 	"strings"
@@ -149,10 +150,17 @@ func run(log *slog.Logger) error {
 		log.Warn("login is disabled (REMORA_AUTH=none); anyone who can reach the UI can read the query log")
 	}
 
+	var adguardIPs []string
+	if cfg.AdGuardURL != "" {
+		adguardIPs = resolveHost(ctx, cfg.AdGuardURL, log)
+	}
+
 	var capStats capture.Stats
 	status := func() web.Status {
 		s := web.Status{
 			AdGuardEnabled: ag != nil,
+			AdGuardIPs:     adguardIPs,
+			MatchDeadline:  corr.MatchDeadline(),
 			PollErrors:     corr.Stats.PollErrors.Load(),
 			Dropped:        corr.Stats.Dropped.Load(),
 			Bridges:        index.BridgeCount(),
@@ -307,4 +315,24 @@ func (h *hostIPs) Run(ctx context.Context) {
 			h.refresh()
 		}
 	}
+}
+
+// resolveHost returns the addresses of the host in an AdGuard URL, so the UI
+// can tell which captured queries went somewhere else. An IP is used as is;
+// a hostname is looked up once at startup.
+func resolveHost(ctx context.Context, rawURL string, log *slog.Logger) []string {
+	u, err := url.Parse(rawURL)
+	if err != nil {
+		return nil
+	}
+	host := u.Hostname()
+	if ip, err := netip.ParseAddr(host); err == nil {
+		return []string{ip.Unmap().String()}
+	}
+	addrs, err := net.DefaultResolver.LookupHost(ctx, host)
+	if err != nil {
+		log.Warn("can't resolve AdGuard's hostname; queries sent elsewhere won't be marked", "host", host, "err", err)
+		return nil
+	}
+	return addrs
 }

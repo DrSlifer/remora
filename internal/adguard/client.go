@@ -65,6 +65,31 @@ func (e Entry) Blocked() bool {
 	return false
 }
 
+// reasonText puts AdGuard's reason codes into plain words.
+var reasonText = map[string]string{
+	"NotFilteredNotFound":    "allowed, no rule matched",
+	"NotFilteredWhiteList":   "allowed by an allowlist rule",
+	"NotFilteredError":       "allowed, AdGuard couldn't check its filters",
+	"FilteredBlackList":      "blocked by a filter rule",
+	"FilteredSafeBrowsing":   "blocked by Safe Browsing",
+	"FilteredParental":       "blocked by parental control",
+	"FilteredInvalid":        "blocked as an invalid request",
+	"FilteredSafeSearch":     "rewritten by Safe Search",
+	"FilteredBlockedService": "blocked service",
+	"Rewrite":                "answered by a DNS rewrite",
+	"RewriteRule":            "answered by a DNS rewrite rule",
+	"RewriteEtcHosts":        "answered from a hosts file",
+}
+
+// ReasonText describes an AdGuard reason code in plain words, or returns
+// the code itself when it isn't one remora knows.
+func ReasonText(reason string) string {
+	if t, ok := reasonText[reason]; ok {
+		return t
+	}
+	return reason
+}
+
 func (c *Client) get(ctx context.Context, path string, q url.Values, out any) error {
 	u := c.base + path
 	if len(q) > 0 {

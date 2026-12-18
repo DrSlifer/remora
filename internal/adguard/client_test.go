@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 )
@@ -84,5 +85,15 @@ func TestBadCredentials(t *testing.T) {
 	defer srv.Close()
 	if _, err := New(srv.URL, "u", "wrong").Version(context.Background()); err == nil {
 		t.Fatal("want auth error")
+	}
+}
+
+func TestConnectionRefusedHint(t *testing.T) {
+	srv := fakeAGH(t, time.Now(), 1)
+	url := srv.URL
+	srv.Close() // nothing listens on this port now
+	_, err := New(url, "u", "p").Version(context.Background())
+	if err == nil || !strings.Contains(err.Error(), "must include the port") {
+		t.Fatalf("want port hint, got %v", err)
 	}
 }

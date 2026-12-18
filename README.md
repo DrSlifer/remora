@@ -64,7 +64,7 @@ don't route the usual way for a host-network container.
 | `REMORA_DATA_DIR` | `/data` | Where `remora.db` lives. |
 | `REMORA_RETENTION_DAYS` | `30` | Queries older than this are deleted. |
 | `DOCKER_HOST` | `unix:///var/run/docker.sock` | Docker API. A socket proxy needs CONTAINERS, NETWORKS and EVENTS. |
-| `REMORA_ADGUARD_URL` | | AdGuard Home web address, e.g. `http://192.168.1.2`. Leave unset to skip AdGuard. |
+| `REMORA_ADGUARD_URL` | | AdGuard Home web UI address including its port, e.g. `http://192.168.1.2:3000`. Leave unset to skip AdGuard. |
 | `REMORA_ADGUARD_USERNAME` / `REMORA_ADGUARD_PASSWORD` (`_FILE`) | | AdGuard Home login. |
 | `REMORA_ADGUARD_POLL` | `10s` | How often to read AdGuard's query log. |
 | `REMORA_HOST_IPS` | auto | Addresses AdGuard sees for this host, comma separated. Auto-detect uses every non-Docker interface address. |

@@ -23,7 +23,7 @@ services:
       REMORA_USERNAME: "admin"
       REMORA_PASSWORD: "change-me"
       # REMORA_AUTH: "none"   # only when Traefik forward-auth (e.g. Pocket ID) protects remora
-      REMORA_ADGUARD_URL: "http://10.0.1.2"
+      REMORA_ADGUARD_URL: "http://10.0.1.2:3000"   # the address you open AdGuard's web UI at, port included
       REMORA_ADGUARD_USERNAME: "remora"
       REMORA_ADGUARD_PASSWORD: "change-me"
       # Docker through a socket proxy instead of the socket mount below. The

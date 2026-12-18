@@ -5,6 +5,7 @@ package adguard
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -12,6 +13,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 )
 
@@ -75,6 +77,9 @@ func (c *Client) get(ctx context.Context, path string, q url.Values, out any) er
 	req.SetBasicAuth(c.user, c.pass)
 	resp, err := c.http.Do(req)
 	if err != nil {
+		if errors.Is(err, syscall.ECONNREFUSED) {
+			return fmt.Errorf("adguard %s: %w (nothing is listening there; REMORA_ADGUARD_URL must include the port you use to open AdGuard's web UI, e.g. http://192.168.1.2:3000)", path, err)
+		}
 		return fmt.Errorf("adguard %s: %w", path, err)
 	}
 	defer resp.Body.Close()

@@ -1,0 +1,38 @@
+{{define "layout"}}<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+{{if .Filter.Live}}<meta http-equiv="refresh" content="10">{{end}}
+<title>{{block "title" .}}remora{{end}}</title>
+<link rel="stylesheet" href="/static/style.css">
+<link rel="icon" href="/static/icon.svg" type="image/svg+xml">
+<script src="/static/app.js" defer></script>
+</head>
+<body class="page-{{.Page}}">
+{{if ne .Page "login"}}
+<header class="top">
+  <a class="brand" href="/"><img src="/static/icon.svg" alt="" width="22" height="22">remora</a>
+  <nav>
+    <a href="/?range={{.Filter.Range}}"{{if eq .Page "queries"}} aria-current="page"{{end}}>Queries</a>
+    <a href="/containers?range={{.Filter.Range}}"{{if eq .Page "containers"}} aria-current="page"{{end}}>Containers</a>
+  </nav>
+  {{if .Auth}}<form method="post" action="/logout" class="signout"><button type="submit">Sign out</button></form>{{end}}
+</header>
+{{end}}
+<main>
+{{template "content" .}}
+</main>
+{{if ne .Page "login"}}
+<footer class="status">
+  <span>Watching {{.Status.Bridges}} Docker {{if eq .Status.Bridges 1}}bridge{{else}}bridges{{end}}.</span>
+  {{if .Status.AdGuardEnabled}}
+    <span>{{if .Status.LastPoll.IsZero}}AdGuard log not read yet{{else}}AdGuard log read {{ago .Status.LastPoll}}{{end}}{{if .Status.PollErrors}}, {{.Status.PollErrors}} failed reads since start{{end}}.</span>
+  {{else}}
+    <span>AdGuard matching is off: set REMORA_ADGUARD_URL to see which rule blocked a query.</span>
+  {{end}}
+  {{if .Status.Dropped}}<span class="warn">{{.Status.Dropped}} queries dropped because remora fell behind.</span>{{end}}
+</footer>
+{{end}}
+</body>
+</html>{{end}}

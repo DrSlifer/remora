@@ -1,0 +1,72 @@
+{{define "title"}}Queries – remora{{end}}
+{{define "content"}}
+<form class="filters" method="get" action="/" data-autosubmit>
+  <label class="field">
+    <span>Container</span>
+    <select name="container">
+      <option value="">All containers</option>
+      {{range .Labels}}<option value="{{.}}"{{if eq . $.Filter.Label}} selected{{end}}>{{.}}</option>{{end}}
+    </select>
+  </label>
+  <label class="field grow">
+    <span>Domain contains</span>
+    <input type="search" name="domain" value="{{.Filter.Domain}}" placeholder="e.g. github.com" autocomplete="off">
+  </label>
+  <fieldset class="seg">
+    <legend>Result</legend>
+    <div class="opts">
+    <label><input type="radio" name="status" value=""{{if eq .Filter.Status ""}} checked{{end}}><span>All</span></label>
+    <label><input type="radio" name="status" value="allowed"{{if eq .Filter.Status "allowed"}} checked{{end}}><span>Allowed</span></label>
+    <label><input type="radio" name="status" value="blocked"{{if eq .Filter.Status "blocked"}} checked{{end}}><span>Blocked</span></label></div>
+  </fieldset>
+  <fieldset class="seg">
+    <legend>Last</legend>
+    <div class="opts">
+    {{range rangeOpt}}<label><input type="radio" name="range" value="{{.}}"{{if eq . $.Filter.Range}} checked{{end}}><span>{{.}}</span></label>{{end}}</div>
+  </fieldset>
+  <label class="live"><input type="checkbox" name="live" value="1"{{if .Filter.Live}} checked{{end}}> Refresh every 10 s</label>
+  <button type="submit" class="apply">Filter</button>
+</form>
+
+{{if .Records}}
+<table class="log">
+  <thead>
+    <tr><th class="t">Time</th><th>Container</th><th>Domain</th><th class="ty">Type</th><th>Result</th><th class="num">Took</th></tr>
+  </thead>
+  <tbody>
+  {{range .Records}}
+    <tr class="{{if .Blocked}}is-blocked{{end}}" style="--h: {{hue .Label}}">
+      <td class="t">{{clock .Time}}</td>
+      <td class="who"><a href="/?container={{.Label}}&amp;range={{$.Filter.Range}}" title="{{if .Container}}{{.Container}} on {{.Network}}, {{end}}{{.ClientIP}}">{{.Label}}</a></td>
+      <td class="dom">
+        <span class="name">{{.Name}}</span>
+        {{if .Blocked}}{{if .AdGuard.Rule}}<span class="why">{{.AdGuard.Rule}} <span class="list">in {{.AdGuard.List}}</span></span>{{end}}
+        {{else if .Answers}}<span class="ans">{{answers .Answers}}</span>{{end}}
+      </td>
+      <td class="ty">{{.Type}}</td>
+      <td class="res">
+        {{if .Blocked}}<span class="tag blocked">blocked</span>
+        {{else if not .Answered}}<span class="tag none">no answer</span>
+        {{else if ne .RCode "NOERROR"}}<span class="tag rcode">{{.RCode}}</span>
+        {{else}}<span class="tag ok">allowed</span>{{end}}
+        {{if eq .Source "adguard"}}<span class="src" title="Seen only in AdGuard's log, not on a Docker bridge">AdGuard only</span>
+        {{else if not .AdGuard.Matched}}<span class="src" title="No matching AdGuard entry was found for this query">not in AdGuard</span>{{end}}
+      </td>
+      <td class="num">{{ms .Latency}}</td>
+    </tr>
+  {{end}}
+  </tbody>
+</table>
+{{if .OlderURL}}<p class="more"><a href="{{.OlderURL}}">Show older queries</a></p>{{end}}
+{{else}}
+<div class="empty">
+  {{if or .Filter.Label .Filter.Domain .Filter.Status}}
+    <p>No queries match these filters in the last {{.Filter.Range}}.</p>
+    <p><a href="/?range={{.Filter.Range}}">Clear filters</a></p>
+  {{else}}
+    <p>No queries in the last {{.Filter.Range}} yet.</p>
+    <p>remora records a query as soon as a container on a Docker bridge sends one. If this stays empty, check that remora itself runs with <code>network_mode: host</code>; it can only see the bridges from the host's network.</p>
+  {{end}}
+</div>
+{{end}}
+{{end}}

@@ -1,0 +1,13 @@
+{{define "title"}}Sign in – remora{{end}}
+{{define "content"}}
+<form class="login" method="post" action="/login">
+  <img src="/static/icon.svg" alt="" width="48" height="48">
+  <h1>remora</h1>
+  <p class="sub">Which container asked for what.</p>
+  {{if .Error}}<p class="error" role="alert">{{.Error}}</p>{{end}}
+  <input type="hidden" name="next" value="{{.Next}}">
+  <label class="field"><span>Username</span><input name="username" autocomplete="username" required autofocus></label>
+  <label class="field"><span>Password</span><input name="password" type="password" autocomplete="current-password" required></label>
+  <button type="submit" class="apply">Sign in</button>
+</form>
+{{end}}

@@ -1,0 +1,20 @@
+# Traefik file-provider config for remora. Labels on remora's container don't
+# route the usual way because it uses host networking, so point Traefik at
+# the host address instead. Adjust the entry point and certificate resolver
+# names to match your Traefik static config.
+http:
+  routers:
+    remora:
+      rule: "Host(`remora.lan.example.com`)"
+      entryPoints:
+        - websecure
+      service: remora
+      tls: {}
+      # With forward auth in front, you can set REMORA_AUTH=none on remora:
+      # middlewares:
+      #   - pocketid@file
+  services:
+    remora:
+      loadBalancer:
+        servers:
+          - url: "http://10.0.1.10:8053"

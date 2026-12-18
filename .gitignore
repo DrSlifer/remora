@@ -1,0 +1,4 @@
+/remora
+*.db
+*.db-shm
+*.db-wal

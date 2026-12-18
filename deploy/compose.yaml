@@ -1,0 +1,37 @@
+# remora on Unraid. Before the first start:
+#   - set REMORA_PASSWORD (or use REMORA_PASSWORD_FILE)
+#   - create an AdGuard Home user for remora and fill in the REMORA_ADGUARD_* values
+#   - set TZ to your time zone
+services:
+  remora:
+    image: ghcr.io/drslifer/remora:latest
+    container_name: remora
+    restart: unless-stopped
+    # Required: the Docker bridges only exist in the host's network namespace.
+    network_mode: host
+    # remora starts as root only to open its capture socket and chown /data,
+    # then drops to PUID/PGID with no capabilities left.
+    cap_drop: [ALL]
+    cap_add: [NET_RAW, SETUID, SETGID, CHOWN]
+    security_opt:
+      - no-new-privileges:true
+    environment:
+      PUID: "99"
+      PGID: "100"
+      TZ: "Etc/UTC"
+      REMORA_LISTEN: ":8053"
+      REMORA_USERNAME: "admin"
+      REMORA_PASSWORD: "change-me"
+      # REMORA_AUTH: "none"   # only when Traefik forward-auth (e.g. Pocket ID) protects remora
+      REMORA_ADGUARD_URL: "http://10.0.1.2"
+      REMORA_ADGUARD_USERNAME: "remora"
+      REMORA_ADGUARD_PASSWORD: "change-me"
+      # Docker through a socket proxy instead of the socket mount below. The
+      # proxy must allow CONTAINERS, NETWORKS and EVENTS, and listen on a host
+      # port, because remora on host networking can't resolve container names.
+      # DOCKER_HOST: "tcp://127.0.0.1:2375"
+    volumes:
+      - /mnt/user/appdata/remora:/data
+      # Note: :ro makes the socket file read-only, not the Docker API.
+      # Prefer the socket proxy above.
+      - /var/run/docker.sock:/var/run/docker.sock:ro

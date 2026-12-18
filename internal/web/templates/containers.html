@@ -1,0 +1,52 @@
+{{define "title"}}Containers – remora{{end}}
+{{define "content"}}
+<form class="filters slim" method="get" action="/containers" data-autosubmit>
+  {{if .Selected}}<input type="hidden" name="container" value="{{.Selected}}">{{end}}
+  <fieldset class="seg">
+    <legend>Last</legend>
+    <div class="opts">
+    {{range rangeOpt}}<label><input type="radio" name="range" value="{{.}}"{{if eq . $.Filter.Range}} checked{{end}}><span>{{.}}</span></label>{{end}}</div>
+  </fieldset>
+  <button type="submit" class="apply">Filter</button>
+</form>
+
+{{if .Stats}}
+<div class="split">
+  <section>
+    <h2>{{len .Stats}} sources, {{.Total.Total}} queries, {{pct .Total.Blocked .Total.Total}} blocked</h2>
+    <table class="who-table">
+      <thead><tr><th>Container</th><th class="num">Queries</th><th class="num">Blocked</th><th class="num">Domains</th><th class="num">Last query</th></tr></thead>
+      <tbody>
+      {{range .Stats}}
+        <tr style="--h: {{hue .Label}}"{{if eq .Label $.Selected}} class="sel"{{end}}>
+          <td class="who"><a href="/containers?container={{.Label}}&amp;range={{$.Filter.Range}}">{{.Label}}</a></td>
+          <td class="num">{{.Total}}</td>
+          <td class="num{{if .Blocked}} has-blocked{{end}}">{{.Blocked}} <small>{{pct .Blocked .Total}}</small></td>
+          <td class="num">{{.Domains}}</td>
+          <td class="num">{{ago .LastQuery}}</td>
+        </tr>
+      {{end}}
+      </tbody>
+    </table>
+  </section>
+  <section class="topdomains"{{if .Selected}} style="--h: {{hue .Selected}}"{{end}}>
+    <h2>{{if .Selected}}Top domains for <span class="who-inline">{{.Selected}}</span>{{else}}Top domains, all containers{{end}}</h2>
+    {{if .Selected}}<p class="sub"><a href="/?container={{.Selected}}&amp;range={{.Filter.Range}}">Open {{.Selected}} in the query log</a> or <a href="/containers?range={{.Filter.Range}}">show all containers</a></p>{{end}}
+    {{if .Top}}
+    <ol class="domains">
+      {{$max := (index .Top 0).Count}}
+      {{range .Top}}
+        <li{{if .Blocked}} class="is-blocked"{{end}}>
+          <a class="name" href="/?domain={{.Name}}{{if $.Selected}}&amp;container={{$.Selected}}{{end}}&amp;range={{$.Filter.Range}}">{{.Name}}</a>
+          <span class="count">{{if eq .Blocked .Count}}<span class="b">{{.Count}} blocked</span>{{else}}{{.Count}}{{if .Blocked}}, <span class="b">{{.Blocked}} blocked</span>{{end}}{{end}}</span>
+          <meter min="0" max="{{$max}}" value="{{.Count}}"></meter>
+        </li>
+      {{end}}
+    </ol>
+    {{else}}<p class="sub">No queries from {{.Selected}} in the last {{.Filter.Range}}.</p>{{end}}
+  </section>
+</div>
+{{else}}
+<div class="empty"><p>No queries in the last {{.Filter.Range}} yet.</p></div>
+{{end}}
+{{end}}

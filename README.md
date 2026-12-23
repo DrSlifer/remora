@@ -9,10 +9,11 @@ apps behind a VPN container).
 It watches Docker containers only. It never sees traffic from the host
 itself, and after startup it holds no permission that could.
 
-> **Status:** v2, first build. The connection log, DNS log, HTTP request log
-> and hook stats work. Coming next (see [`docs/design.md`](docs/design.md)):
-> flags for suspicious connections, IP owner names from MaxMind, hourly
-> summaries, a size cap, a settings page, and per-container pages with charts.
+> **Status:** v2, in progress. The connection, DNS and HTTP request logs,
+> the settings page and the hook stats work. Coming next (see
+> [`docs/design.md`](docs/design.md)): flags for suspicious connections, IP
+> owner names from MaxMind, hourly summaries, a size cap, and per-container
+> pages with charts.
 
 ## How it works
 
@@ -25,12 +26,17 @@ nothing else. The kernel runs them only for those processes:
   connections that skip DNS: hard-coded IPs, DNS over HTTPS, DNS over TLS.
 - **Names:** the hostname an app sends when it starts TLS (SNI), the `Host`
   header of plain HTTP requests, and the container's own DNS answers. A
-  connection to another container is named after that container.
+  connection to another container is named after that container, including
+  one made through the Docker host's address to a published port or to a
+  host-network container. Multicast and broadcast traffic is named after its
+  protocol (mDNS, SSDP, Plex GDM discovery, ...).
 - **DNS:** queries and replies, including lookups through Docker's resolver at
   `127.0.0.11`, with the result and how long it took.
 - **HTTP requests:** method, host and path of plain-HTTP requests. Query
   values are replaced with `***` before saving, because API keys travel
-  there. Headers and bodies are never stored. HTTPS paths are encrypted, so
+  there; only paging and sorting values (`page`, `pageSize`, `limit`,
+  `offset`, `sort`, `sortKey`, `sortDirection`, `order`) are kept. Headers
+  and bodies are never stored. HTTPS paths are encrypted, so
   HTTPS shows up by hostname only.
 
 The programs never change or drop traffic. They're attached through BPF links,
@@ -95,12 +101,41 @@ works too, but the socket gives full control of Docker even when mounted
 
 The label `remora.name` on a container overrides the name remora shows.
 
+The **settings page** holds what can change while remora runs, without a
+restart:
+
+- **Hide by default:** containers left out of every page unless you pick them
+  in a filter. They're still recorded.
+- **Don't record:** containers whose traffic remora ignores. The kernel
+  programs skip them before doing anything else.
+- **Traffic inside a container:** record connections a container makes to
+  itself (off by default).
+- **Docker host addresses:** remora learns the host's addresses from
+  host-network containers' traffic and from Docker's network gateways; add
+  any it misses here.
+
 ## Reading the logs
 
 **Connections** groups identical connections from the last few seconds into
-one row with a count. The default view shows traffic leaving Docker (internet
-and LAN); the Destination filter shows connections to other containers, to
-the Docker host, to Docker's DNS, or everything.
+one row with a count. Each destination has a type:
+
+| Type | Meaning |
+|---|---|
+| internet | a public address |
+| LAN | a private address that isn't the Docker host or a container |
+| Tailscale / CGNAT | `100.64.0.0/10` |
+| link-local | `169.254.0.0/16`, `fe80::/10` |
+| multicast | `224.0.0.0/4`, `ff00::/8` |
+| broadcast | `255.255.255.255`, a Docker network's broadcast address, or UDP to a private address ending in `.255` |
+| container | another container |
+| Docker host | the host itself, when no container serves that port |
+| Docker DNS | `127.0.0.11` |
+| inside | the container's own localhost |
+
+The default view shows traffic leaving Docker: internet, LAN, Tailscale /
+CGNAT and link-local. The Destination filter picks any other type. The
+Containers and Compose projects filters take several at once, either as
+"only these" or "hide these".
 
 A destination without a name means the app connected without a DNS lookup
 remora saw and sent no hostname. Those are worth a look.
@@ -112,10 +147,12 @@ while with `sysctl -w kernel.bpf_stats_enabled=1` and off with `=0`.
 ## API
 
 `GET /api/connections`, `/api/dns` and `/api/requests` return JSON, newest
-first. They take the same parameters as the pages: `container`, `q` (text
-search), `scope` (connections only: `external`, `lan`, `internal`, `host`,
-`docker-dns`, `localhost`, `all`), `range` (`1h`, `24h`, `7d`), `before` (an
-ID, for paging) and `limit` (up to 1000).
+first. They take the same parameters as the pages: `container` and `project`
+(repeatable), `cmode` and `pmode` (`only` or `hide`), `showhidden=1`, `q`
+(text search), `scope` (connections only: `external`, `lan`, `cgnat`,
+`link-local`, `multicast`, `broadcast`, `internal`, `host`, `docker-dns`,
+`localhost`, `all`), `range` (`1h`, `24h`, `7d`), `before` (an ID, for
+paging) and `limit` (up to 1000).
 
 ## Development
 

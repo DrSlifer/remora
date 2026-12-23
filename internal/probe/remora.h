@@ -11,19 +11,30 @@ enum ev_type {
 	EV_DNS_REPLY = 3, /* incoming UDP from port 53 */
 	EV_TLS = 4,       /* first TLS ClientHello on a TCP socket */
 	EV_HTTP = 5,      /* outgoing TCP payload that starts with an HTTP method */
+	EV_SERVE = 6,     /* a TCP socket that didn't connect() received data: a server port */
 };
 
 enum counter {
 	CNT_RINGBUF_FULL = 0, /* events lost because userspace fell behind */
+	CNT_SKIPPED = 1,      /* hook runs for containers on the "don't record" list */
 	CNT_MAX = 4,
 };
 
-/* Addresses are 16 bytes; IPv4 is stored IPv4-mapped (::ffff:a.b.c.d). */
+/* Addresses are 16 bytes; IPv4 is stored IPv4-mapped (::ffff:a.b.c.d).
+ *
+ *   kind         daddr/dport            saddr
+ *   CONNECT      destination asked for  (zero)
+ *   DNS_QUERY,
+ *   TLS, HTTP    destination asked for  packet source (the container's or host's address)
+ *   DNS_REPLY    the replying server    packet destination (local address)
+ *   SERVE        local address and port remote peer
+ */
 struct conn_ev {
 	__u64 ts;     /* bpf_ktime_get_ns */
 	__u64 cgroup; /* cgroup v2 ID (inode of the container's cgroup folder) */
 	__u64 cookie; /* socket cookie */
 	__u8 daddr[16];
+	__u8 saddr[16];
 	__u32 type;  /* enum ev_type */
 	__u32 count; /* EV_CONNECT for UDP: sends since the last event for this destination */
 	__u16 dport; /* host byte order */

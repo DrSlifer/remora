@@ -18,6 +18,7 @@
     <a href="/dns?range={{.Filter.Range}}"{{if eq .Page "dns"}} aria-current="page"{{end}}>DNS</a>
     <a href="/requests?range={{.Filter.Range}}"{{if eq .Page "requests"}} aria-current="page"{{end}}>HTTP requests</a>
     <a href="/hooks"{{if eq .Page "hooks"}} aria-current="page"{{end}}>Hooks</a>
+    <a href="/settings"{{if eq .Page "settings"}} aria-current="page"{{end}}>Settings</a>
   </nav>
   {{if .Auth}}<form method="post" action="/logout" class="signout"><button type="submit">Sign out</button></form>{{end}}
 </header>
@@ -38,13 +39,40 @@
 
 {{define "filters"}}
 <form class="filters" method="get" action="{{if eq .Page "connections"}}/{{else}}/{{.Page}}{{end}}" data-autosubmit>
-  <label class="field">
-    <span>Container</span>
-    <select name="container">
-      <option value="">All containers</option>
-      {{range .Containers}}<option value="{{.}}"{{if eq . $.Filter.Container}} selected{{end}}>{{.}}</option>{{end}}
-    </select>
-  </label>
+  <div class="field">
+    <span>Containers</span>
+    <details class="pick" data-manual>
+      <summary>{{pickText "All containers" .Filter.Containers .Filter.CMode}}</summary>
+      <div class="pick-body">
+        <div class="pick-mode">
+          <label><input type="radio" name="cmode" value="only"{{if ne .Filter.CMode "hide"}} checked{{end}}> Only these</label>
+          <label><input type="radio" name="cmode" value="hide"{{if eq .Filter.CMode "hide"}} checked{{end}}> Hide these</label>
+        </div>
+        <div class="pick-list">
+        {{range .Containers}}<label><input type="checkbox" name="container" value="{{.}}"{{if has $.Filter.Containers .}} checked{{end}}> {{.}}</label>{{end}}
+        </div>
+        <button type="submit" class="apply-pick">Apply</button>
+      </div>
+    </details>
+  </div>
+  {{if .Projects}}
+  <div class="field">
+    <span>Compose projects</span>
+    <details class="pick" data-manual>
+      <summary>{{pickText "All projects" .Filter.Projects .Filter.PMode}}</summary>
+      <div class="pick-body">
+        <div class="pick-mode">
+          <label><input type="radio" name="pmode" value="only"{{if ne .Filter.PMode "hide"}} checked{{end}}> Only these</label>
+          <label><input type="radio" name="pmode" value="hide"{{if eq .Filter.PMode "hide"}} checked{{end}}> Hide these</label>
+        </div>
+        <div class="pick-list">
+        {{range .Projects}}<label><input type="checkbox" name="project" value="{{.}}"{{if has $.Filter.Projects .}} checked{{end}}> {{.}}</label>{{end}}
+        </div>
+        <button type="submit" class="apply-pick">Apply</button>
+      </div>
+    </details>
+  </div>
+  {{end}}
   <label class="field grow">
     <span>{{if eq .Page "dns"}}Name or answer contains{{else if eq .Page "requests"}}Host, path or IP contains{{else}}Name or IP contains{{end}}</span>
     <input type="search" name="q" value="{{.Filter.Text}}" placeholder="e.g. github.com" autocomplete="off">
@@ -63,8 +91,10 @@
     {{range rangeOpt}}<label><input type="radio" name="range" value="{{.}}"{{if eq . $.Filter.Range}} checked{{end}}><span>{{.}}</span></label>{{end}}</div>
   </fieldset>
   <label class="live"><input type="checkbox" name="live" value="1"{{if .Filter.Live}} checked{{end}}> Refresh every 10 s</label>
+  {{if .Filter.ShowHidden}}<input type="hidden" name="showhidden" value="1">{{end}}
   <button type="submit" class="apply">Filter</button>
 </form>
+{{if .Filter.HiddenNow}}<p class="hidden-note">Not shown, hidden by your settings: {{range $i, $h := .Filter.HiddenNow}}{{if $i}}, {{end}}{{$h}}{{end}}. <a href="{{.Filter.ShowHiddenAt}}">Show them</a></p>{{end}}
 {{end}}
 
 {{define "empty"}}

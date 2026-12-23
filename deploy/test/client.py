@@ -39,6 +39,12 @@ while args:
                 socket.create_connection((ip, port), timeout=2).close(); print("tcp", ip, port, "open")
             except Exception as e:
                 print("tcp", ip, port, e)
+        elif a == "udp":
+            ip, port = args.pop(0), int(args.pop(0))
+            s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            s.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+            s.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_TTL, 1)
+            s.sendto(b"x", (ip, port)); print("udp", ip, port)
         elif a == "udpspray":
             ip, n = args.pop(0), int(args.pop(0))
             s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)

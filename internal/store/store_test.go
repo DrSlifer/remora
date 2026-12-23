@@ -49,9 +49,21 @@ func TestWriteAndFilter(t *testing.T) {
 	if ls, _ := s.Lookups(ctx, Filter{Text: "100%x"}); len(ls) != 0 {
 		t.Fatal("% matched as a wildcard")
 	}
-	rs, _ := s.Requests(ctx, Filter{Container: "sonarr"})
+	rs, _ := s.Requests(ctx, Filter{Containers: []string{"sonarr"}})
 	if len(rs) != 1 || rs[0].Count != 4 {
 		t.Fatalf("requests = %+v", rs)
+	}
+	if cs, _ := s.Conns(ctx, Filter{Containers: []string{"sonarr"}, ExcludeContainers: true}); len(cs) != 1 || cs[0].Container != "plex" {
+		t.Fatalf("exclude = %+v", cs)
+	}
+	if cs, _ := s.Conns(ctx, Filter{Projects: []string{"arr"}, Hide: []string{"plex"}}); len(cs) != 2 {
+		t.Fatalf("project = %+v", cs)
+	}
+	if cs, _ := s.Conns(ctx, Filter{Hide: []string{"sonarr"}}); len(cs) != 1 {
+		t.Fatalf("hide = %+v", cs)
+	}
+	if ps, _ := s.Projects(ctx); len(ps) != 1 || ps[0] != "arr" {
+		t.Fatalf("projects = %v", ps)
 	}
 	names, _ := s.Containers(ctx)
 	if len(names) != 2 || names[0] != "plex" || names[1] != "sonarr" {

@@ -14,6 +14,7 @@ import (
 
 	"github.com/DrSlifer/remora/internal/docker"
 	"github.com/DrSlifer/remora/internal/probe"
+	"github.com/DrSlifer/remora/internal/settings"
 	"github.com/DrSlifer/remora/internal/store"
 )
 
@@ -25,6 +26,7 @@ type fakeDocker struct {
 	byID map[string]docker.Owner
 	byIP map[netip.Addr]docker.Owner
 	gw   netip.Addr
+	pub  map[uint16]docker.Owner
 }
 
 func (f fakeDocker) ByID(_ context.Context, id string) (docker.Owner, bool) {
@@ -33,6 +35,11 @@ func (f fakeDocker) ByID(_ context.Context, id string) (docker.Owner, bool) {
 }
 func (f fakeDocker) Peek(ip netip.Addr) (docker.Owner, bool) { o, ok := f.byIP[ip]; return o, ok }
 func (f fakeDocker) IsGateway(ip netip.Addr) bool            { return ip == f.gw }
+func (f fakeDocker) IsBroadcast(ip netip.Addr) bool          { return ip.String() == "172.18.255.255" }
+func (f fakeDocker) PublishedPort(proto string, port uint16) (docker.Owner, bool) {
+	o, ok := f.pub[port]
+	return o, ok && proto == "tcp"
+}
 
 type fakeSink struct{ batches []store.Batch }
 
@@ -190,7 +197,8 @@ func TestCollector(t *testing.T) {
 func TestRepeatedConnectionsAreGrouped(t *testing.T) {
 	sink := &fakeSink{}
 	c := &Collector{Cgroups: fakeCgroups{1: "s"}, Docker: fakeDocker{byID: map[string]docker.Owner{"s": {ContainerID: "s", Label: "sonarr"}}},
-		Sink: sink, Log: slog.New(slog.NewTextHandler(io.Discard, nil)), RecordLocalhost: true}
+		Sink: sink, Log: slog.New(slog.NewTextHandler(io.Discard, nil)),
+		Settings: func() settings.Settings { return settings.Settings{RecordLocalhost: true} }}
 	clock := time.Unix(1_800_000_000, 0)
 	c.now = func() time.Time { return clock }
 	c.init()
@@ -244,5 +252,80 @@ func TestLateContainerIsNamed(t *testing.T) {
 	b = sink.all()
 	if len(c.deferred) != 0 || b.Conns[len(b.Conns)-1].Container != UnknownLabel || c.Stats.Unattributed.Load() != 1 {
 		t.Fatalf("unknown handling: deferred=%d conns=%+v", len(c.deferred), b.Conns)
+	}
+}
+
+func TestAddressTypesAndDockerHost(t *testing.T) {
+	plex := docker.Owner{ContainerID: "p", Label: "plex", NetworkMode: "host"}
+	seerr := docker.Owner{ContainerID: "s", Label: "seerr", NetworkMode: "seerr"}
+	sonarr := docker.Owner{ContainerID: "n", Label: "sonarr", NetworkMode: "arr"}
+	qbit := docker.Owner{ContainerID: "q", Label: "qbittorrent", Name: "qbittorrent", NetworkMode: "vpn"}
+	sink := &fakeSink{}
+	set := settings.Settings{DontRecord: []string{"qbittorrent"}, HostAddrs: []string{"192.168.50.4"}}
+	c := &Collector{
+		Cgroups: fakeCgroups{1: "p", 2: "s", 3: "q"},
+		Docker: fakeDocker{byID: map[string]docker.Owner{"p": plex, "s": seerr, "q": qbit},
+			pub: map[uint16]docker.Owner{8989: sonarr}},
+		Sink: sink, Log: slog.New(slog.NewTextHandler(io.Discard, nil)),
+		Settings: func() settings.Settings { return set },
+	}
+	clock := time.Unix(1_800_000_000, 0)
+	c.now = func() time.Time { return clock }
+	c.init()
+	ctx := context.Background()
+	ev := func(e probe.Event) { e.Time = clock; c.handle(ctx, e) }
+
+	// seerr connects before remora knows 192.168.1.10 is the host.
+	ev(probe.Event{Kind: probe.Connect, Cgroup: 2, Cookie: 1, Dst: ap("192.168.1.10:32400"), Proto: probe.TCP})
+	// Plex (host network) serves a connection on 192.168.1.10:32400: remora
+	// learns the host's address and who listens on the port.
+	ev(probe.Event{Kind: probe.Serve, Cgroup: 1, Cookie: 2, Dst: ap("192.168.1.10:32400"), Src: netip.MustParseAddr("192.168.1.50"), Proto: probe.TCP})
+	ev(probe.Event{Kind: probe.Connect, Cgroup: 2, Cookie: 3, Dst: ap("192.168.1.10:32400"), Proto: probe.TCP})
+	// A published port of a bridge container, through a manually added host address.
+	ev(probe.Event{Kind: probe.Connect, Cgroup: 2, Cookie: 4, Dst: ap("192.168.50.4:8989"), Proto: probe.TCP})
+	// Plex's discovery broadcasts and mDNS, and other address types.
+	ev(probe.Event{Kind: probe.Connect, Cgroup: 1, Cookie: 5, Dst: ap("172.16.36.255:32414"), Proto: probe.UDP, Count: 6})
+	ev(probe.Event{Kind: probe.Connect, Cgroup: 1, Cookie: 6, Dst: ap("172.18.255.255:9999"), Proto: probe.UDP, Count: 1})
+	ev(probe.Event{Kind: probe.Connect, Cgroup: 1, Cookie: 7, Dst: ap("224.0.0.251:5353"), Proto: probe.UDP, Count: 1})
+	ev(probe.Event{Kind: probe.Connect, Cgroup: 2, Cookie: 8, Dst: ap("100.101.102.103:443"), Proto: probe.TCP})
+	ev(probe.Event{Kind: probe.Connect, Cgroup: 2, Cookie: 9, Dst: ap("169.254.169.254:80"), Proto: probe.TCP})
+	ev(probe.Event{Kind: probe.Connect, Cgroup: 2, Cookie: 10, Dst: ap("192.168.1.255:80"), Proto: probe.TCP}) // TCP: not a broadcast
+	// qbittorrent is on the "don't record" list.
+	ev(probe.Event{Kind: probe.Connect, Cgroup: 3, Cookie: 11, Dst: ap("203.0.113.7:6881"), Proto: probe.UDP, Count: 1})
+
+	c.expire(time.Time{})
+	c.flush(ctx)
+	got := map[string][]store.Conn{}
+	for _, cn := range sink.all().Conns {
+		k := cn.Container + " " + PortLabel(cn.DstIP, cn.DstPort)
+		got[k] = append(got[k], cn)
+	}
+	check := func(key, name, scope string) {
+		t.Helper()
+		for _, cn := range got[key] {
+			if cn.Name == name && cn.Scope == scope {
+				return
+			}
+		}
+		t.Errorf("%s: want name %q scope %s; have %+v", key, name, scope, got[key])
+	}
+	// Both connections are classified when they finish, after Plex's serve
+	// event taught remora the port, so the first one is named too.
+	if cs := got["seerr 192.168.1.10:32400"]; len(cs) != 1 || cs[0].Name != "plex" || cs[0].Scope != store.ScopeInternal || cs[0].Count != 2 {
+		t.Errorf("seerr to plex = %+v", cs)
+	}
+	check("seerr 192.168.50.4:8989", "sonarr", store.ScopeInternal)
+	check("plex 172.16.36.255:32414", "Plex GDM discovery", store.ScopeBroadcast)
+	check("plex 172.18.255.255:9999", "", store.ScopeBroadcast)
+	check("plex 224.0.0.251:5353", "mDNS", store.ScopeMulticast)
+	check("seerr 100.101.102.103:443", "", store.ScopeCGNAT)
+	check("seerr 169.254.169.254:80", "", store.ScopeLinkLocal)
+	check("seerr 192.168.1.255:80", "", store.ScopeLAN)
+	if len(got["qbittorrent 203.0.113.7:6881"]) != 0 || c.Stats.Skipped.Load() != 1 {
+		t.Errorf("don't-record container was recorded: %+v", got["qbittorrent 203.0.113.7:6881"])
+	}
+	h := c.Host()
+	if len(h.Addrs) != 1 || h.Addrs[0].String() != "192.168.1.10" || len(h.Listeners) != 1 || h.Listeners[0].Container != "plex" {
+		t.Errorf("host view = %+v", h)
 	}
 }

@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"net"
 	"net/netip"
+	"slices"
 	"strconv"
 	"sync/atomic"
 	"time"
@@ -15,6 +16,7 @@ import (
 	"github.com/DrSlifer/remora/internal/dnsmsg"
 	"github.com/DrSlifer/remora/internal/docker"
 	"github.com/DrSlifer/remora/internal/probe"
+	"github.com/DrSlifer/remora/internal/settings"
 	"github.com/DrSlifer/remora/internal/sniff"
 	"github.com/DrSlifer/remora/internal/store"
 )
@@ -29,6 +31,8 @@ type Docker interface {
 	ByID(ctx context.Context, id string) (docker.Owner, bool)
 	Peek(ip netip.Addr) (docker.Owner, bool)
 	IsGateway(ip netip.Addr) bool
+	IsBroadcast(ip netip.Addr) bool
+	PublishedPort(proto string, port uint16) (docker.Owner, bool)
 }
 
 // Sink receives batches.
@@ -44,8 +48,9 @@ const (
 
 // Stats are counters for the stats page. Safe to read from any goroutine.
 type Stats struct {
-	Events       [6]atomic.Uint64 // by probe.Kind
+	Events       [7]atomic.Uint64 // by probe.Kind
 	Unattributed atomic.Uint64    // events whose cgroup matched no container
+	Skipped      atomic.Uint64    // events from "don't record" containers that reached remora
 	Unparsed     atomic.Uint64    // DNS, TLS or HTTP payloads that didn't parse
 	WriteErrors  atomic.Uint64
 	LastWrite    atomic.Int64 // unix nanoseconds
@@ -58,9 +63,9 @@ type Collector struct {
 	Sink    Sink
 	Log     *slog.Logger
 
-	// RecordLocalhost keeps connections inside a container's own network
-	// namespace (to 127.0.0.1, or to its own IP). Off by default.
-	RecordLocalhost bool
+	// Settings returns the settings page's current values. Nil means
+	// defaults.
+	Settings func() settings.Settings
 
 	ConnWait   time.Duration // how long a TCP connection waits for its TLS or HTTP name
 	DNSTimeout time.Duration // how long a query waits for its reply
@@ -68,8 +73,12 @@ type Collector struct {
 
 	Stats Stats
 
+	hostView atomic.Pointer[HostView]
+
 	now       func() time.Time
-	pending   map[uint64]*pendingConn // by socket cookie
+	hostAddrs map[netip.Addr]time.Time // the Docker host's addresses, learned
+	listeners map[uint16]listener      // TCP ports host-network containers serve on
+	pending   map[uint64]*pendingConn  // by socket cookie
 	queries   map[queryKey]*pendingQuery
 	names     map[string]map[netip.Addr]learned // by container ID
 	lastPrune time.Time
@@ -93,10 +102,46 @@ const DeferFor = 3 * time.Second
 
 const maxDeferred = 8192
 
+type listener struct {
+	owner docker.Owner
+	seen  time.Time
+}
+
+// HostView is what remora has learned about the Docker host, for the hooks
+// page.
+type HostView struct {
+	Addrs     []netip.Addr
+	Listeners []Listener
+}
+
+// Listener is a TCP port a host-network container serves on.
+type Listener struct {
+	Port      uint16
+	Container string
+}
+
+// Host returns what remora has learned about the Docker host so far.
+func (c *Collector) Host() HostView {
+	if v := c.hostView.Load(); v != nil {
+		return *v
+	}
+	return HostView{}
+}
+
+// hostForget is how long a learned host address or listener lasts without
+// being seen again.
+const hostForget = 24 * time.Hour
+
+// pendingConn is a TCP connection waiting up to ConnWait for its TLS or
+// HTTP name. It is classified when it finishes, so facts learned in the
+// meantime (such as which container serves the port) still apply.
 type pendingConn struct {
-	c  store.Conn
-	at time.Time
-	id string // source container ID, for the DNS name cache
+	ev           probe.Event
+	src          store.Source
+	owner        docker.Owner
+	id           string // source container ID, for the DNS name cache
+	at           time.Time
+	name, source string
 }
 
 type queryKey struct {
@@ -145,6 +190,15 @@ func (c *Collector) init() {
 	c.conns = map[connKey]*store.Conn{}
 	c.requests = map[reqKey]*store.Request{}
 	c.deferredCg = map[uint64]int{}
+	c.hostAddrs = map[netip.Addr]time.Time{}
+	c.listeners = map[uint16]listener{}
+}
+
+func (c *Collector) settings() settings.Settings {
+	if c.Settings == nil {
+		return settings.Settings{}
+	}
+	return c.Settings()
 }
 
 // Run handles events until ctx is done or events closes, then writes what
@@ -243,6 +297,15 @@ func (c *Collector) retryDeferred(ctx context.Context, now time.Time) {
 }
 
 func (c *Collector) process(ev probe.Event, src store.Source, owner docker.Owner, id string) {
+	// The kernel skips these containers already; this catches events from
+	// before a settings change reached it, or a kernel that refused the update.
+	if c.settings().Skips(src.Container, owner.Name) {
+		c.Stats.Skipped.Add(1)
+		return
+	}
+	if owner.HostNetwork() {
+		c.learnHost(ev, owner)
+	}
 	switch ev.Kind {
 	case probe.Connect:
 		c.onConnect(ev, src, owner, id)
@@ -308,11 +371,11 @@ func (c *Collector) resolve(ctx context.Context, cgroup uint64) (store.Source, d
 }
 
 func (c *Collector) onConnect(ev probe.Event, src store.Source, owner docker.Owner, id string) {
-	conn, keep := c.classify(src, owner, ev)
-	if !keep {
-		return
-	}
 	if ev.Proto == probe.UDP {
+		conn, keep := c.classify(src, owner, ev)
+		if !keep {
+			return
+		}
 		c.nameFromDNS(&conn, id)
 		conn.Count = max(int(ev.Count), 1)
 		c.addConn(conn)
@@ -321,8 +384,7 @@ func (c *Collector) onConnect(ev probe.Event, src store.Source, owner docker.Own
 	if old, ok := c.pending[ev.Cookie]; ok {
 		c.finish(old)
 	}
-	conn.Count = 1
-	c.pending[ev.Cookie] = &pendingConn{c: conn, at: ev.Time, id: id}
+	c.pending[ev.Cookie] = &pendingConn{ev: ev, src: src, owner: owner, id: id, at: ev.Time}
 }
 
 // onName applies a TLS or HTTP name to the connection it arrived on. A
@@ -330,28 +392,15 @@ func (c *Collector) onConnect(ev probe.Event, src store.Source, owner docker.Own
 // longer than ConnWait) is recorded from this event instead.
 func (c *Collector) onName(ev probe.Event, src store.Source, owner docker.Owner, id, name, source string) {
 	if p, ok := c.pending[ev.Cookie]; ok {
-		if name != "" && better(source, p.c.NameSource) {
-			p.c.Name, p.c.NameSource = name, source
-		}
-		if source == store.NameTLS {
-			c.finish(p) // nothing better than the TLS name will come
-			delete(c.pending, ev.Cookie)
+		if name != "" && better(source, p.source) {
+			p.name, p.source = name, source
 		}
 		return
 	}
 	if source == store.NameHTTP {
 		return // later requests on a keep-alive connection
 	}
-	conn, keep := c.classify(src, owner, ev)
-	if !keep {
-		return
-	}
-	if name != "" {
-		conn.Name, conn.NameSource = name, source
-	}
-	conn.Count = 1
-	c.nameFromDNS(&conn, id)
-	c.addConn(conn)
+	c.finish(&pendingConn{ev: ev, src: src, owner: owner, id: id, name: name, source: source})
 }
 
 // better reports whether name source a beats b.
@@ -361,48 +410,165 @@ func better(a, b string) bool {
 }
 
 func (c *Collector) finish(p *pendingConn) {
-	if p.c.Name == "" {
-		c.nameFromDNS(&p.c, p.id)
+	conn, keep := c.classify(p.src, p.owner, p.ev)
+	if !keep {
+		return
 	}
-	c.addConn(p.c)
+	if p.name != "" && better(p.source, conn.NameSource) {
+		conn.Name, conn.NameSource = p.name, p.source
+	}
+	conn.Count = 1
+	c.nameFromDNS(&conn, p.id)
+	c.addConn(conn)
 }
 
 // classify fills in where a connection went. It returns false for traffic
-// inside the container that RecordLocalhost says to skip.
+// inside the container that the localhost setting says to skip.
 func (c *Collector) classify(src store.Source, owner docker.Owner, ev probe.Event) (store.Conn, bool) {
 	dst := ev.Dst.Addr().Unmap()
-	conn := store.Conn{Source: src, First: ev.Time, Last: ev.Time, Proto: protoName(ev.Proto),
-		DstIP: dst.String(), DstPort: int(ev.Dst.Port())}
+	port := ev.Dst.Port()
+	proto := protoName(ev.Proto)
+	conn := store.Conn{Source: src, First: ev.Time, Last: ev.Time, Proto: proto,
+		DstIP: dst.String(), DstPort: int(port)}
+	toContainer := func(peer docker.Owner) {
+		if peer.ContainerID == owner.ContainerID && owner.ContainerID != "" {
+			conn.Scope = store.ScopeLocalhost
+			return
+		}
+		conn.Scope, conn.Peer = store.ScopeInternal, peer.Label
+		conn.Name, conn.NameSource = peer.Label, store.NameContainer
+	}
 	switch {
-	case dst == dockerDNS && ev.Dst.Port() == 53:
+	case dst == dockerDNS && port == 53:
 		conn.Scope = store.ScopeDockerDNS
 		conn.Name, conn.NameSource = "Docker DNS", store.NameContainer
 	case dst.IsLoopback() || dst.IsUnspecified():
-		if owner.HostNetwork() {
-			conn.Scope = store.ScopeHost
-		} else {
+		if !owner.HostNetwork() {
 			conn.Scope = store.ScopeLocalhost
+		} else if l, ok := c.listener(proto, port); ok {
+			toContainer(l)
+		} else {
+			conn.Scope = store.ScopeHost
 		}
+	case dst.IsMulticast():
+		conn.Scope = store.ScopeMulticast
+		c.protocolName(&conn, port)
+	case c.isBroadcast(dst, ev.Proto):
+		conn.Scope = store.ScopeBroadcast
+		c.protocolName(&conn, port)
 	default:
 		if peer, ok := c.Docker.Peek(dst); ok {
-			if peer.ContainerID == owner.ContainerID && owner.ContainerID != "" {
-				conn.Scope = store.ScopeLocalhost
+			toContainer(peer)
+		} else if c.isHost(dst) {
+			if peer, ok := c.Docker.PublishedPort(proto, port); ok {
+				toContainer(peer)
+			} else if l, ok := c.listener(proto, port); ok {
+				toContainer(l)
 			} else {
-				conn.Scope, conn.Peer = store.ScopeInternal, peer.Label
-				conn.Name, conn.NameSource = peer.Label, store.NameContainer
+				conn.Scope = store.ScopeHost
 			}
-		} else if c.Docker.IsGateway(dst) {
-			conn.Scope = store.ScopeHost
-		} else if dst.IsPrivate() || dst.IsLinkLocalUnicast() || cgnat.Contains(dst) {
+		} else if cgnat.Contains(dst) {
+			conn.Scope = store.ScopeCGNAT
+		} else if dst.IsLinkLocalUnicast() {
+			conn.Scope = store.ScopeLinkLocal
+		} else if dst.IsPrivate() {
 			conn.Scope = store.ScopeLAN
 		} else {
 			conn.Scope = store.ScopeExternal
 		}
 	}
-	if conn.Scope == store.ScopeLocalhost && !c.RecordLocalhost {
+	if conn.Scope == store.ScopeLocalhost && !c.settings().RecordLocalhost {
 		return conn, false
 	}
 	return conn, true
+}
+
+var broadcastAll = netip.MustParseAddr("255.255.255.255")
+
+// isBroadcast: the limited broadcast address, a Docker network's broadcast
+// address, or UDP to a private IPv4 address ending in .255 (a guess, but
+// UDP to a real machine at .255 is rare).
+func (c *Collector) isBroadcast(dst netip.Addr, proto uint8) bool {
+	if dst == broadcastAll || c.Docker.IsBroadcast(dst) {
+		return true
+	}
+	return proto == probe.UDP && dst.Is4() && dst.IsPrivate() && dst.As4()[3] == 255
+}
+
+func (c *Collector) isHost(ip netip.Addr) bool {
+	if c.Docker.IsGateway(ip) {
+		return true
+	}
+	if _, ok := c.hostAddrs[ip]; ok {
+		return true
+	}
+	return slices.Contains(c.settings().HostAddrList(), ip)
+}
+
+func (c *Collector) listener(proto string, port uint16) (docker.Owner, bool) {
+	if proto != "tcp" {
+		return docker.Owner{}, false
+	}
+	l, ok := c.listeners[port]
+	return l.owner, ok
+}
+
+// learnHost picks up the Docker host's addresses and the ports host-network
+// containers serve on, from a host-network container's packets.
+func (c *Collector) learnHost(ev probe.Event, owner docker.Owner) {
+	changed := false
+	addHost := func(a netip.Addr) {
+		if !a.IsValid() || a.IsLoopback() || a.IsUnspecified() || a.IsMulticast() || a.IsLinkLocalUnicast() {
+			return
+		}
+		if _, ok := c.hostAddrs[a]; !ok {
+			changed = true
+		}
+		c.hostAddrs[a] = ev.Time
+	}
+	switch ev.Kind {
+	case probe.DNSQuery, probe.TLS, probe.HTTP:
+		addHost(ev.Src)
+	case probe.DNSReply:
+		addHost(ev.Src) // the local address the reply arrived on
+	case probe.Serve:
+		addHost(ev.Dst.Addr())
+		if ev.Proto == probe.TCP {
+			if l, ok := c.listeners[ev.Dst.Port()]; !ok || l.owner.ContainerID != owner.ContainerID {
+				changed = true
+			}
+			c.listeners[ev.Dst.Port()] = listener{owner: owner, seen: ev.Time}
+		}
+	}
+	if changed {
+		c.publishHost()
+	}
+}
+
+func (c *Collector) publishHost() {
+	var v HostView
+	for a := range c.hostAddrs {
+		v.Addrs = append(v.Addrs, a)
+	}
+	slices.SortFunc(v.Addrs, func(a, b netip.Addr) int { return a.Compare(b) })
+	for p, l := range c.listeners {
+		v.Listeners = append(v.Listeners, Listener{Port: p, Container: l.owner.Label})
+	}
+	slices.SortFunc(v.Listeners, func(a, b Listener) int { return int(a.Port) - int(b.Port) })
+	c.hostView.Store(&v)
+}
+
+// protocols names multicast and broadcast traffic by its UDP port.
+var protocols = map[uint16]string{
+	67: "DHCP", 68: "DHCP", 137: "NetBIOS name service", 138: "NetBIOS datagrams",
+	1900: "SSDP", 3702: "WS-Discovery", 5353: "mDNS", 5355: "LLMNR", 6771: "BitTorrent local peer discovery",
+	32410: "Plex GDM discovery", 32412: "Plex GDM discovery", 32413: "Plex GDM discovery", 32414: "Plex GDM discovery",
+}
+
+func (c *Collector) protocolName(conn *store.Conn, port uint16) {
+	if name, ok := protocols[port]; ok {
+		conn.Name, conn.NameSource = name, store.NameProtocol
+	}
 }
 
 var (
@@ -498,6 +664,24 @@ func (c *Collector) expire(now time.Time) {
 		if now.IsZero() || now.Sub(q.l.Time) >= c.DNSTimeout {
 			c.lookups = append(c.lookups, q.l)
 			delete(c.queries, k)
+		}
+	}
+	if !now.IsZero() && now.Sub(c.lastPrune) >= time.Minute {
+		changed := false
+		for a, seen := range c.hostAddrs {
+			if now.Sub(seen) > hostForget {
+				delete(c.hostAddrs, a)
+				changed = true
+			}
+		}
+		for p, l := range c.listeners {
+			if now.Sub(l.seen) > hostForget {
+				delete(c.listeners, p)
+				changed = true
+			}
+		}
+		if changed {
+			c.publishHost()
 		}
 	}
 	if now.IsZero() || now.Sub(c.lastPrune) >= time.Minute {

@@ -153,8 +153,13 @@ func cleanHost(h string) string {
 	return strings.ToLower(h)
 }
 
+// harmless are query keys whose values are kept: paging and sorting.
+var harmless = map[string]bool{"page": true, "pagesize": true, "limit": true, "offset": true,
+	"sortkey": true, "sortdirection": true, "sort": true, "order": true}
+
 // MaskQuery replaces every query value with *** and drops any fragment:
-// API keys and tokens often travel as query parameters.
+// API keys and tokens often travel as query parameters. Values of a few
+// paging and sorting keys are kept when short.
 func MaskQuery(target string) string {
 	target, _, _ = strings.Cut(target, "#")
 	path, query, ok := strings.Cut(target, "?")
@@ -168,6 +173,8 @@ func MaskQuery(target string) string {
 	for i, p := range pairs {
 		k, v, hasEq := strings.Cut(p, "=")
 		switch {
+		case hasEq && v != "" && harmless[strings.ToLower(k)] && len(v) <= 32:
+			// keep
 		case hasEq && v != "":
 			pairs[i] = k + "=***"
 		case !hasEq && p != "":

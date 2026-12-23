@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/DrSlifer/remora/internal/probe"
+	"github.com/DrSlifer/remora/internal/settings"
 	"github.com/DrSlifer/remora/internal/store"
 )
 
@@ -39,15 +40,35 @@ func (f *fakeStore) Requests(context.Context, store.Filter) ([]store.Request, er
 		Method: "GET", Host: "prowlarr:9696", Path: "/api/v1/search?apikey=***", DstIP: "172.18.0.9", DstPort: 9696, Count: 2}}, nil
 }
 
-func (f *fakeStore) Containers(context.Context) ([]string, error) { return []string{"sonarr"}, nil }
+func (f *fakeStore) Containers(context.Context) ([]string, error) {
+	return []string{"qbittorrent", "sonarr"}, nil
+}
+func (f *fakeStore) Projects(context.Context) ([]string, error) { return []string{"arr"}, nil }
+
+type fakeSettings struct{ s settings.Settings }
+
+func (f *fakeSettings) Get() settings.Settings { return f.s }
+func (f *fakeSettings) Save(_ context.Context, s settings.Settings) error {
+	s, err := s.Normalize()
+	if err == nil {
+		f.s = s
+	}
+	return err
+}
 
 func newTestServer(auth *Auth) (*Server, *fakeStore) {
+	s, st, _ := newTestServerWithSettings(auth)
+	return s, st
+}
+
+func newTestServerWithSettings(auth *Auth) (*Server, *fakeStore, *fakeSettings) {
 	st := &fakeStore{}
+	set := &fakeSettings{}
 	status := func() Status {
 		return Status{Folder: "/docker-cgroup", Running: 12, Watched: 12,
 			Hooks: []probe.HookStat{{Name: "egress", RunCount: 1000, RunTime: 250 * time.Microsecond}}}
 	}
-	return New(st, auth, status, slog.New(slog.NewTextHandler(io.Discard, nil))), st
+	return New(st, set, auth, status, slog.New(slog.NewTextHandler(io.Discard, nil))), st, set
 }
 
 func get(t *testing.T, h http.Handler, path string, cookies ...*http.Cookie) *httptest.ResponseRecorder {
@@ -71,7 +92,7 @@ func TestPages(t *testing.T) {
 	if strings.Contains(body, "<script>x</script>") {
 		t.Fatal("container name not escaped")
 	}
-	if !slices.Equal(st.last.Scopes, []string{store.ScopeExternal, store.ScopeLAN}) {
+	if !slices.Equal(st.last.Scopes, []string{store.ScopeExternal, store.ScopeLAN, store.ScopeCGNAT, store.ScopeLinkLocal}) {
 		t.Fatalf("default scopes = %v", st.last.Scopes)
 	}
 	get(t, s, "/?scope=all")
@@ -79,7 +100,7 @@ func TestPages(t *testing.T) {
 		t.Fatalf("all scopes = %v", st.last.Scopes)
 	}
 	get(t, s, "/?scope=bogus")
-	if len(st.last.Scopes) != 2 {
+	if len(st.last.Scopes) != 4 {
 		t.Fatal("unknown scope should fall back to the default")
 	}
 	if rec := get(t, s, "/dns"); rec.Code != 200 || !strings.Contains(rec.Body.String(), "asked Docker DNS") {
@@ -152,5 +173,53 @@ func TestSafeNext(t *testing.T) {
 		if got := safeNext(in); got != want {
 			t.Errorf("safeNext(%q) = %q, want %q", in, got, want)
 		}
+	}
+}
+
+func TestFiltersAndSettings(t *testing.T) {
+	s, st, set := newTestServerWithSettings(nil)
+	set.s.Hidden = []string{"qbittorrent"}
+
+	body := get(t, s, "/").Body.String()
+	if !slices.Equal(st.last.Hide, []string{"qbittorrent"}) || !strings.Contains(body, "hidden by your settings: qbittorrent") {
+		t.Fatalf("hidden default: %+v", st.last)
+	}
+	get(t, s, "/?showhidden=1")
+	if len(st.last.Hide) != 0 {
+		t.Fatal("showhidden ignored")
+	}
+	get(t, s, "/?container=qbittorrent")
+	if len(st.last.Hide) != 0 || !slices.Equal(st.last.Containers, []string{"qbittorrent"}) || st.last.ExcludeContainers {
+		t.Fatalf("explicit pick: %+v", st.last)
+	}
+	get(t, s, "/?container=plex&container=sonarr&cmode=hide&project=arr&pmode=hide")
+	if !st.last.ExcludeContainers || len(st.last.Containers) != 2 || !st.last.ExcludeProjects || !slices.Equal(st.last.Hide, []string{"qbittorrent"}) {
+		t.Fatalf("hide mode: %+v", st.last)
+	}
+
+	if rec := get(t, s, "/settings"); rec.Code != 200 || !strings.Contains(rec.Body.String(), `name="skip" value="sonarr"`) {
+		t.Fatalf("settings page: %d", rec.Code)
+	}
+	post := func(form url.Values, origin string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest("POST", "/settings", strings.NewReader(form.Encode()))
+		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		if origin != "" {
+			req.Header.Set("Origin", origin)
+			req.Header.Set("Sec-Fetch-Site", "cross-site")
+		}
+		rec := httptest.NewRecorder()
+		s.ServeHTTP(rec, req)
+		return rec
+	}
+	rec := post(url.Values{"skip": {"qbittorrent"}, "localhost": {"1"}, "host_addrs": {"192.168.1.10\n10.0.0.2"}}, "")
+	if rec.Code != http.StatusSeeOther || !set.s.RecordLocalhost || !slices.Equal(set.s.DontRecord, []string{"qbittorrent"}) ||
+		len(set.s.Hidden) != 0 || len(set.s.HostAddrs) != 2 {
+		t.Fatalf("save: %d %+v", rec.Code, set.s)
+	}
+	if rec := post(url.Values{"host_addrs": {"not-an-ip"}}, ""); rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "not an IP") {
+		t.Fatalf("bad address: %d", rec.Code)
+	}
+	if rec := post(url.Values{"skip": {"sonarr"}}, "https://evil.example"); rec.Code != http.StatusForbidden || slices.Contains(set.s.DontRecord, "sonarr") {
+		t.Fatalf("cross-site post: %d %+v", rec.Code, set.s)
 	}
 }

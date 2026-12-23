@@ -13,7 +13,7 @@
       <td class="who"><a href="/?container={{.Container}}&amp;range={{$.Filter.Range}}&amp;scope={{$.Filter.Scope}}"{{if .Project}} title="Compose project {{.Project}}"{{end}}>{{.Container}}</a></td>
       <td class="dom">
         {{if .Name}}<span class="name" title="Named from {{how .NameSource}}">{{.Name}}</span><span class="ans">{{.DstIP}}</span>
-        {{else}}<span class="name ip">{{.DstIP}}</span><span class="ans">no name: the app connected without a DNS lookup remora saw, and sent no hostname</span>{{end}}
+        {{else}}<span class="name ip">{{.DstIP}}</span>{{if or (eq .Scope "multicast") (eq .Scope "broadcast")}}<span class="ans">{{.Scope}}, unknown protocol</span>{{else}}<span class="ans">no name: no DNS lookup, TLS hostname or HTTP Host header named this address</span>{{end}}{{end}}
       </td>
       <td class="ty">{{.Proto}} {{.DstPort}}</td>
       <td class="res"><span class="tag scope-{{.Scope}}">{{scopeText .Scope}}</span></td>

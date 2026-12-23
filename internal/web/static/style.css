@@ -173,3 +173,36 @@ h2 { font-size: 1rem; font-weight: 600; margin: 8px 0 8px; }
   .top nav { overflow-x: auto; max-width: 100%; }
   .log .who a { white-space: normal; word-break: break-all; }
 }
+
+/* Filter checklists */
+.pick { position: relative; }
+.pick summary { list-style: none; cursor: pointer; font-size: 0.95rem; color: var(--ink); background: var(--surface);
+  border: 1px solid var(--rule); border-radius: 6px; padding: 6px 28px 6px 9px; min-height: 34px; min-width: 190px;
+  max-width: 320px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; position: relative; }
+.pick summary::-webkit-details-marker { display: none; }
+.pick summary::after { content: "▾"; position: absolute; right: 10px; color: var(--muted); }
+.pick-body { position: absolute; z-index: 10; top: calc(100% + 4px); left: 0; min-width: 260px; max-width: 360px;
+  background: var(--surface); border: 1px solid var(--rule); border-radius: 8px; padding: 10px;
+  box-shadow: 0 6px 24px rgb(0 0 0 / 0.18); color: var(--ink); }
+.pick-mode { display: flex; gap: 14px; padding-bottom: 8px; margin-bottom: 6px; border-bottom: 1px solid var(--rule); }
+.pick-list { max-height: 300px; overflow-y: auto; display: flex; flex-direction: column; }
+.pick-list label, .pick-mode label { display: flex; gap: 8px; align-items: center; padding: 4px 2px; font-size: 0.92rem; }
+.apply-pick { margin-top: 8px; width: 100%; font: inherit; font-weight: 600; background: var(--teal); color: var(--bg);
+  border: 0; border-radius: 6px; padding: 6px; cursor: pointer; }
+.hidden-note { font-size: 0.85rem; color: var(--muted); margin: 8px 0 0; }
+
+/* Settings */
+.settings { max-width: 760px; padding-top: 8px; }
+.settings section { margin: 8px 0 26px; }
+.set-table td.who span { font-weight: 600; color: hsl(var(--h) var(--who-s) var(--who-l)); }
+.set-table td.who small { color: var(--muted); }
+.set-table .c { text-align: center; width: 9em; }
+.set-table input { width: 18px; height: 18px; }
+.check { display: flex; gap: 8px; align-items: center; }
+.settings textarea { font: inherit; font-family: ui-monospace, monospace; font-size: 0.9rem; width: 100%; max-width: 360px;
+  background: var(--surface); color: var(--ink); border: 1px solid var(--rule); border-radius: 6px; padding: 8px; }
+.ok { color: var(--teal); background: var(--surface); border: 1px solid var(--rule); padding: 8px 10px; border-radius: 6px; }
+.save { display: block; }
+.tag.scope-multicast, .tag.scope-broadcast, .tag.scope-link-local { color: var(--muted); font-weight: 500; padding-left: 0; }
+.tag.scope-cgnat { color: var(--amber); padding-left: 0; }
+.set-more summary { cursor: pointer; color: var(--muted); padding: 10px 0 6px; }

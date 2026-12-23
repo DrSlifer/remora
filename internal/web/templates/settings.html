@@ -1,0 +1,47 @@
+{{define "title"}}Settings – remora{{end}}
+{{define "content"}}
+<form class="settings" method="post" action="/settings">
+  {{if .Saved}}<p class="ok" role="status">Saved. Changes apply now; no restart needed.</p>{{end}}
+  {{if .Error}}<p class="error" role="alert">{{.Error}}</p>{{end}}
+
+  <section>
+    <h2>Containers</h2>
+    <p class="sub"><strong>Hide by default</strong> leaves a container out of every page unless you pick it in a filter; remora still records it. <strong>Don't record</strong> makes remora ignore the container's traffic entirely, from the next second on. Rows already saved stay until they age out.</p>
+    {{if .Rows}}
+    <table class="set-table">
+      <thead><tr><th>Container</th><th class="c">Hide by default</th><th class="c">Don't record</th></tr></thead>
+      <tbody>{{range .Rows}}{{if .Running}}{{template "setrow" .}}{{end}}{{end}}</tbody>
+    </table>
+    {{if .Stopped}}
+    <details class="set-more"{{if .StoppedChecked}} open{{end}}>
+      <summary>{{.Stopped}} containers that aren't running (seen in the log or already in a list)</summary>
+      <table class="set-table"><tbody>{{range .Rows}}{{if not .Running}}{{template "setrow" .}}{{end}}{{end}}</tbody></table>
+    </details>
+    {{end}}
+    {{else}}<p class="sub">No containers known yet.</p>{{end}}
+  </section>
+
+  <section>
+    <h2>Traffic inside a container</h2>
+    <label class="check"><input type="checkbox" name="localhost" value="1"{{if .Settings.RecordLocalhost}} checked{{end}}> Record connections a container makes to itself (to 127.0.0.1 or its own address)</label>
+    <p class="sub">Off by default: an app talking to its own database on localhost can produce a lot of rows.</p>
+  </section>
+
+  <section>
+    <h2>Docker host addresses</h2>
+    <p class="sub">remora learns these on its own (see <a href="/hooks">Hooks</a>). Add any it misses, one per line, so connections to them are named after the container serving the port.</p>
+    <textarea name="host_addrs" rows="3" spellcheck="false" placeholder="e.g. 192.168.1.10">{{range .Settings.HostAddrs}}{{.}}
+{{end}}</textarea>
+  </section>
+
+  <button type="submit" class="apply save">Save settings</button>
+</form>
+{{end}}
+
+{{define "setrow"}}
+<tr style="--h: {{hue .Name}}">
+  <td class="who"><span>{{.Name}}</span></td>
+  <td class="c"><input type="checkbox" name="hide" value="{{.Name}}" aria-label="Hide {{.Name}} by default"{{if .Hidden}} checked{{end}}></td>
+  <td class="c"><input type="checkbox" name="skip" value="{{.Name}}" aria-label="Don't record {{.Name}}"{{if .Skip}} checked{{end}}></td>
+</tr>
+{{end}}

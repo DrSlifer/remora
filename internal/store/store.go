@@ -22,6 +22,10 @@ const (
 	ScopeHost      = "host"       // the Docker host (bridge gateway, or loopback from a host-network container)
 	ScopeLocalhost = "localhost"  // the container's own network namespace
 	ScopeDockerDNS = "docker-dns" // Docker's resolver at 127.0.0.11
+	ScopeCGNAT     = "cgnat"      // 100.64.0.0/10: Tailscale and carrier-grade NAT
+	ScopeLinkLocal = "link-local" // 169.254.0.0/16, fe80::/10
+	ScopeMulticast = "multicast"
+	ScopeBroadcast = "broadcast"
 )
 
 // Name sources, best first.
@@ -30,6 +34,7 @@ const (
 	NameHTTP      = "http"      // HTTP Host header
 	NameDNS       = "dns"       // the container's earlier DNS answer
 	NameContainer = "container" // the destination is a container
+	NameProtocol  = "protocol"  // the well-known protocol of a multicast or broadcast port
 )
 
 // Source identifies the container an entry belongs to.
@@ -233,12 +238,16 @@ func (s *Store) Write(ctx context.Context, b Batch) error {
 
 // Filter selects log entries. Zero fields match everything.
 type Filter struct {
-	Container string
-	Text      string   // substring of the name, host, path or IP
-	Scopes    []string // connections only
-	Since     time.Time
-	Before    int64 // entries with a smaller ID, for paging
-	Limit     int
+	Containers        []string // only these containers, or with ExcludeContainers, all but these
+	ExcludeContainers bool
+	Projects          []string // the same for compose projects
+	ExcludeProjects   bool
+	Hide              []string // containers left out in any case (hidden by default)
+	Text              string   // substring of the name, host, path or IP
+	Scopes            []string // connections only
+	Since             time.Time
+	Before            int64 // entries with a smaller ID, for paging
+	Limit             int
 }
 
 func (f Filter) limit() int {
@@ -258,6 +267,24 @@ func (w *where) add(cond string, args ...any) {
 	w.args = append(w.args, args...)
 }
 
+// sel adds "col IN (...)" or "col NOT IN (...)".
+func (w *where) sel(col string, vals []string, exclude bool) {
+	if len(vals) == 0 {
+		return
+	}
+	op := " IN "
+	if exclude {
+		op = " NOT IN "
+	}
+	w.add(col+op+"(?"+strings.Repeat(",?", len(vals)-1)+")", toAny(vals)...)
+}
+
+func (w *where) common(f Filter) {
+	w.sel("container", f.Containers, f.ExcludeContainers)
+	w.sel("project", f.Projects, f.ExcludeProjects)
+	w.sel("container", f.Hide, true)
+}
+
 func (w *where) sql() string {
 	if len(w.parts) == 0 {
 		return ""
@@ -273,9 +300,7 @@ func like(s string) string {
 // Conns returns connection log entries, newest first.
 func (s *Store) Conns(ctx context.Context, f Filter) ([]Conn, error) {
 	var w where
-	if f.Container != "" {
-		w.add("container = ?", f.Container)
-	}
+	w.common(f)
 	if f.Text != "" {
 		p := like(f.Text)
 		w.add(`(name LIKE ? ESCAPE '\' OR dst_ip LIKE ? ESCAPE '\' OR peer LIKE ? ESCAPE '\')`, p, p, p)
@@ -313,9 +338,7 @@ func (s *Store) Conns(ctx context.Context, f Filter) ([]Conn, error) {
 // Lookups returns DNS lookups, newest first.
 func (s *Store) Lookups(ctx context.Context, f Filter) ([]Lookup, error) {
 	var w where
-	if f.Container != "" {
-		w.add("container = ?", f.Container)
-	}
+	w.common(f)
 	if f.Text != "" {
 		p := like(f.Text)
 		w.add(`(qname LIKE ? ESCAPE '\' OR answers LIKE ? ESCAPE '\')`, p, p)
@@ -354,9 +377,7 @@ func (s *Store) Lookups(ctx context.Context, f Filter) ([]Lookup, error) {
 // Requests returns plain-HTTP requests, newest first.
 func (s *Store) Requests(ctx context.Context, f Filter) ([]Request, error) {
 	var w where
-	if f.Container != "" {
-		w.add("container = ?", f.Container)
-	}
+	w.common(f)
 	if f.Text != "" {
 		p := like(f.Text)
 		w.add(`(host LIKE ? ESCAPE '\' OR path LIKE ? ESCAPE '\' OR dst_ip LIKE ? ESCAPE '\')`, p, p, p)
@@ -402,6 +423,25 @@ func (s *Store) Containers(ctx context.Context) ([]string, error) {
 			return nil, err
 		}
 		out = append(out, c)
+	}
+	return out, rows.Err()
+}
+
+// Projects returns every compose project in the log, sorted.
+func (s *Store) Projects(ctx context.Context) ([]string, error) {
+	rows, err := s.r.QueryContext(ctx, `SELECT project FROM connections WHERE project <> ''
+		UNION SELECT project FROM dns WHERE project <> '' UNION SELECT project FROM requests WHERE project <> '' ORDER BY 1`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []string
+	for rows.Next() {
+		var p string
+		if err := rows.Scan(&p); err != nil {
+			return nil, err
+		}
+		out = append(out, p)
 	}
 	return out, rows.Err()
 }

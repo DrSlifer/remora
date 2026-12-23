@@ -25,6 +25,7 @@ type Owner struct {
 	// NetworkMode is "host", "container:<id>", or a network name.
 	NetworkMode string
 	Network     string // for IP lookups: the network the IP is on
+	Running     bool
 }
 
 // HostNetwork reports whether the container uses the host's network.
@@ -60,11 +61,13 @@ type Index struct {
 	log   *slog.Logger
 	Grace time.Duration
 
-	mu       sync.RWMutex
-	byIP     map[netip.Addr]ownerEntry
-	byID     map[string]ownerEntry
-	gateways map[netip.Addr]bool
-	running  int
+	mu         sync.RWMutex
+	byIP       map[netip.Addr]ownerEntry
+	byID       map[string]ownerEntry
+	gateways   map[netip.Addr]bool
+	broadcasts map[netip.Addr]bool // broadcast address of each IPv4 bridge subnet
+	published  map[Port]Owner
+	running    int
 
 	refresh     chan struct{}
 	lastOnMiss  time.Time
@@ -76,6 +79,7 @@ func NewIndex(src Source, log *slog.Logger) *Index {
 	return &Index{
 		src: src, log: log, Grace: 10 * time.Minute,
 		byIP: map[netip.Addr]ownerEntry{}, byID: map[string]ownerEntry{}, gateways: map[netip.Addr]bool{},
+		broadcasts: map[netip.Addr]bool{}, published: map[Port]Owner{},
 		refresh: make(chan struct{}, 1),
 	}
 }
@@ -92,6 +96,34 @@ func (x *Index) IsGateway(ip netip.Addr) bool {
 	x.mu.RLock()
 	defer x.mu.RUnlock()
 	return x.gateways[ip.Unmap()]
+}
+
+// IsBroadcast reports whether ip is the broadcast address of a Docker
+// network.
+func (x *Index) IsBroadcast(ip netip.Addr) bool {
+	x.mu.RLock()
+	defer x.mu.RUnlock()
+	return x.broadcasts[ip.Unmap()]
+}
+
+// PublishedPort returns the running container that publishes port on the
+// host.
+func (x *Index) PublishedPort(proto string, port uint16) (Owner, bool) {
+	x.mu.RLock()
+	defer x.mu.RUnlock()
+	o, ok := x.published[Port{Proto: proto, Public: port}]
+	return o, ok
+}
+
+// Owners returns every known container, stopped ones included.
+func (x *Index) Owners() []Owner {
+	x.mu.RLock()
+	defer x.mu.RUnlock()
+	out := make([]Owner, 0, len(x.byID))
+	for _, e := range x.byID {
+		out = append(out, e.Owner)
+	}
+	return out
 }
 
 // ByID returns the container with this ID, running or stopped. On a miss it
@@ -159,24 +191,37 @@ func (x *Index) Sync(ctx context.Context) error {
 	}
 	now := time.Now()
 	gateways := map[netip.Addr]bool{}
+	broadcasts := map[netip.Addr]bool{}
 	for _, n := range nets {
 		for _, g := range n.Gateways {
 			gateways[g] = true
 		}
+		for _, p := range n.Subnets {
+			if b, ok := broadcastOf(p); ok {
+				broadcasts[b] = true
+			}
+		}
 	}
+	published := map[Port]Owner{}
 	ips := map[netip.Addr]Owner{}
 	ids := map[string]Owner{}
 	running := 0
 	for _, c := range cts {
-		if c.State == "running" || c.State == "" {
+		isRunning := c.State == "running" || c.State == ""
+		if isRunning {
 			running++
 		}
 		o := Owner{ContainerID: c.ID, Name: c.Name, Label: c.Labels[LabelKey], Project: c.Labels[ProjectKey],
-			Image: c.Image, NetworkMode: c.NetworkMode}
+			Image: c.Image, NetworkMode: c.NetworkMode, Running: isRunning}
 		if o.Label == "" {
 			o.Label = c.Name
 		}
 		ids[c.ID] = o
+		if isRunning {
+			for _, pt := range c.Ports {
+				published[pt] = o
+			}
+		}
 		for netName, ep := range c.Networks {
 			on := o
 			on.Network = netName
@@ -199,6 +244,8 @@ func (x *Index) Sync(ctx context.Context) error {
 		x.byID[id] = ownerEntry{Owner: o}
 	}
 	x.gateways = gateways
+	x.broadcasts = broadcasts
+	x.published = published
 	x.running = running
 	return nil
 }
@@ -278,4 +325,15 @@ func (x *Index) watchEvents(ctx context.Context) {
 		}
 		backoff = min(backoff*2, 30*time.Second)
 	}
+}
+
+// broadcastOf returns the broadcast address of an IPv4 subnet.
+func broadcastOf(p netip.Prefix) (netip.Addr, bool) {
+	if !p.Addr().Is4() || p.Bits() >= 31 {
+		return netip.Addr{}, false
+	}
+	a := p.Masked().Addr().As4()
+	host := uint32(1)<<(32-p.Bits()) - 1
+	v := uint32(a[0])<<24 | uint32(a[1])<<16 | uint32(a[2])<<8 | uint32(a[3]) | host
+	return netip.AddrFrom4([4]byte{byte(v >> 24), byte(v >> 16), byte(v >> 8), byte(v)}), true
 }

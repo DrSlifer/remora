@@ -50,10 +50,12 @@ func TestHTTPRequest(t *testing.T) {
 		ok         bool
 		host, path string
 	}{
-		{"GET /api/v3/series?apikey=SECRET&page=2 HTTP/1.1\r\nUser-Agent: x\r\nHost: Sonarr:8989\r\nAuthorization: Bearer TOKEN\r\n\r\n", true, "sonarr:8989", "/api/v3/series?apikey=***&page=***"},
+		{"GET /api/v3/series?apikey=SECRET&page=2 HTTP/1.1\r\nUser-Agent: x\r\nHost: Sonarr:8989\r\nAuthorization: Bearer TOKEN\r\n\r\n", true, "sonarr:8989", "/api/v3/series?apikey=***&page=2"},
 		{"POST http://user:pass@proxy.example/x?t=abc#frag HTTP/1.1\r\n\r\n", true, "proxy.example", "/x?t=***"},
 		{"GET /plain HTTP/1.0\r\nhost: user:pw@Example.org\r\n\r\n", true, "example.org", "/plain"},
 		{"GET /?token HTTP/1.1\r\n\r\n", true, "", "/?***"},
+		{"GET /api/v3/queue?includeUnknownSeriesItems=true&page=1&pageSize=50&sortDirection=descending&sortKey=timeleft HTTP/1.1\r\n\r\n", true, "",
+			"/api/v3/queue?includeUnknownSeriesItems=***&page=1&pageSize=50&sortDirection=descending&sortKey=timeleft"},
 		{"HTTP/1.1 200 OK\r\n\r\n", false, "", ""},
 		{"BREW /pot HTTP/1.1\r\n\r\n", false, "", ""},
 	}

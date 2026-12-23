@@ -19,6 +19,7 @@ type remoraConnEv struct {
 	Cgroup uint64
 	Cookie uint64
 	Daddr  [16]uint8
+	Saddr  [16]uint8
 	Type   uint32
 	Count  uint32
 	Dport  uint16
@@ -34,6 +35,22 @@ type remoraDataEv struct {
 	Data  [4096]uint8
 }
 
+type remoraSeenKey struct {
+	_      structs.HostLayout
+	Cgroup uint64
+	Addr   [16]uint8
+	Port   uint16
+	Kind   uint8
+	Pad    [5]uint8
+}
+
+type remoraSeenVal struct {
+	_     structs.HostLayout
+	Last  uint64
+	Count uint32
+	Pad   uint32
+}
+
 type remoraSkInfo struct {
 	_     structs.HostLayout
 	Daddr [16]uint8
@@ -42,29 +59,15 @@ type remoraSkInfo struct {
 	Pad   [5]uint8
 }
 
-type remoraUdpKey struct {
-	_      structs.HostLayout
-	Cgroup uint64
-	Daddr  [16]uint8
-	Dport  uint16
-	Pad    [6]uint8
-}
-
-type remoraUdpVal struct {
-	_     structs.HostLayout
-	Last  uint64
-	Count uint32
-	Pad   uint32
-}
-
 // Names of all BPF objects in the ELF.
 //
 // Used for safe lookups in a Collection or CollectionSpec.
 const (
 	remoraMapCounters     = "counters"
 	remoraMapEvents       = "events"
+	remoraMapSeen         = "seen"
+	remoraMapSkip         = "skip"
 	remoraMapSocks        = "socks"
-	remoraMapUdpSeen      = "udp_seen"
 	remoraProgConnect4    = "connect4"
 	remoraProgConnect6    = "connect6"
 	remoraProgEgress      = "egress"
@@ -131,8 +134,9 @@ type remoraProgramSpecs struct {
 type remoraMapSpecs struct {
 	Counters *ebpf.MapSpec `ebpf:"counters"`
 	Events   *ebpf.MapSpec `ebpf:"events"`
+	Seen     *ebpf.MapSpec `ebpf:"seen"`
+	Skip     *ebpf.MapSpec `ebpf:"skip"`
 	Socks    *ebpf.MapSpec `ebpf:"socks"`
-	UdpSeen  *ebpf.MapSpec `ebpf:"udp_seen"`
 }
 
 // remoraVariableSpecs contains global variables before they are loaded into the kernel.
@@ -165,16 +169,18 @@ func (o *remoraObjects) Close() error {
 type remoraMaps struct {
 	Counters *ebpf.Map `ebpf:"counters"`
 	Events   *ebpf.Map `ebpf:"events"`
+	Seen     *ebpf.Map `ebpf:"seen"`
+	Skip     *ebpf.Map `ebpf:"skip"`
 	Socks    *ebpf.Map `ebpf:"socks"`
-	UdpSeen  *ebpf.Map `ebpf:"udp_seen"`
 }
 
 func (m *remoraMaps) Close() error {
 	return _RemoraClose(
 		m.Counters,
 		m.Events,
+		m.Seen,
+		m.Skip,
 		m.Socks,
-		m.UdpSeen,
 	)
 }
 

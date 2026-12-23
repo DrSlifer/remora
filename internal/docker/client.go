@@ -65,6 +65,13 @@ type Container struct {
 	Labels      map[string]string
 	NetworkMode string              // "host", "container:<id>", a network name, ...
 	Networks    map[string]Endpoint // keyed by network name
+	Ports       []Port              // ports published on the host
+}
+
+// Port is a container port published on the host.
+type Port struct {
+	Proto  string // "tcp" or "udp"
+	Public uint16 // port on the host
 }
 
 // Endpoint is a container's address on one network.
@@ -77,7 +84,8 @@ type Endpoint struct {
 type Network struct {
 	ID       string
 	Name     string
-	Gateways []netip.Addr // the host's addresses on this network
+	Gateways []netip.Addr   // the host's addresses on this network
+	Subnets  []netip.Prefix // the network's address ranges
 }
 
 func (c *Client) get(ctx context.Context, path string, query url.Values, out any) error {
@@ -107,12 +115,16 @@ func (c *Client) get(ctx context.Context, path string, query url.Values, out any
 // container that has just exited can still be named.
 func (c *Client) Containers(ctx context.Context) ([]Container, error) {
 	var raw []struct {
-		ID              string
-		Names           []string
-		State           string
-		Image           string
-		Labels          map[string]string
-		HostConfig      struct{ NetworkMode string }
+		ID         string
+		Names      []string
+		State      string
+		Image      string
+		Labels     map[string]string
+		HostConfig struct{ NetworkMode string }
+		Ports      []struct {
+			PublicPort uint16
+			Type       string
+		}
 		NetworkSettings struct {
 			Networks map[string]struct {
 				IPAddress         string
@@ -128,6 +140,14 @@ func (c *Client) Containers(ctx context.Context) ([]Container, error) {
 		ct := Container{ID: r.ID, State: r.State, Image: r.Image, Labels: r.Labels, NetworkMode: r.HostConfig.NetworkMode, Networks: map[string]Endpoint{}}
 		if len(r.Names) > 0 {
 			ct.Name = strings.TrimPrefix(r.Names[0], "/")
+		}
+		seen := map[Port]bool{}
+		for _, p := range r.Ports {
+			pt := Port{Proto: p.Type, Public: p.PublicPort}
+			if p.PublicPort != 0 && !seen[pt] { // Docker lists IPv4 and IPv6 bindings separately
+				seen[pt] = true
+				ct.Ports = append(ct.Ports, pt)
+			}
 		}
 		for name, n := range r.NetworkSettings.Networks {
 			var ep Endpoint
@@ -147,7 +167,7 @@ func (c *Client) BridgeNetworks(ctx context.Context) ([]Network, error) {
 		Name   string
 		Driver string
 		IPAM   struct {
-			Config []struct{ Gateway string }
+			Config []struct{ Gateway, Subnet string }
 		}
 	}
 	q := url.Values{"filters": {`{"driver":["bridge"]}`}}
@@ -163,6 +183,9 @@ func (c *Client) BridgeNetworks(ctx context.Context) ([]Network, error) {
 		for _, cfg := range r.IPAM.Config {
 			if a, err := netip.ParseAddr(cfg.Gateway); err == nil {
 				n.Gateways = append(n.Gateways, a.Unmap())
+			}
+			if p, err := netip.ParsePrefix(cfg.Subnet); err == nil {
+				n.Subnets = append(n.Subnets, p.Masked())
 			}
 		}
 		out = append(out, n)

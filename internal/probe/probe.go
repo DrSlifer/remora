@@ -26,6 +26,7 @@ const (
 	DNSReply Kind = 3 // incoming UDP from port 53
 	TLS      Kind = 4 // first TLS ClientHello on a TCP socket
 	HTTP     Kind = 5 // outgoing TCP payload starting with an HTTP method
+	Serve    Kind = 6 // a TCP socket that never connected received data: a server port
 )
 
 func (k Kind) String() string {
@@ -40,6 +41,8 @@ func (k Kind) String() string {
 		return "tls"
 	case HTTP:
 		return "http"
+	case Serve:
+		return "serve"
 	}
 	return fmt.Sprintf("kind%d", uint32(k))
 }
@@ -57,8 +60,12 @@ type Event struct {
 	Cgroup uint64 // cgroup v2 ID of the sending (or receiving) socket
 	Cookie uint64 // socket cookie, the same for every event on one socket
 	// Dst is the destination the app asked for. For DNSReply it is the
-	// server that answered.
-	Dst   netip.AddrPort
+	// server that answered; for Serve, the local address and port.
+	Dst netip.AddrPort
+	// Src is the packet's source address for DNSQuery, TLS and HTTP (the
+	// container's own address, or the host's for host-network containers),
+	// the local address for DNSReply, and the remote peer for Serve.
+	Src   netip.Addr
 	Proto uint8
 	Count uint32 // Connect over UDP: sends since the last event for this destination
 	Data  []byte // payload for DNS, TLS and HTTP events (may be truncated)
@@ -167,7 +174,7 @@ func (p *Probe) Read() (Event, error) {
 	}
 }
 
-const connSize = 56 // sizeof(struct conn_ev)
+const connSize = 72 // sizeof(struct conn_ev)
 
 func (p *Probe) decode(b []byte) (Event, bool) {
 	if len(b) < connSize {
@@ -183,10 +190,11 @@ func (p *Probe) decode(b []byte) (Event, bool) {
 		Cgroup: h.Cgroup,
 		Cookie: h.Cookie,
 		Dst:    netip.AddrPortFrom(netip.AddrFrom16(h.Daddr).Unmap(), h.Dport),
+		Src:    netip.AddrFrom16(h.Saddr).Unmap(),
 		Proto:  h.Proto,
 		Count:  h.Count,
 	}
-	if ev.Kind == Connect {
+	if ev.Kind == Connect || ev.Kind == Serve {
 		return ev, true
 	}
 	if len(b) < connSize+8 {
@@ -224,11 +232,9 @@ func (p *Probe) Stats() []HookStat {
 	return out
 }
 
-// RingbufFull returns how many events the kernel dropped because remora
-// fell behind.
-func (p *Probe) RingbufFull() uint64 {
+func (p *Probe) counter(i uint32) uint64 {
 	var per []uint64
-	if err := p.objs.Counters.Lookup(uint32(0), &per); err != nil {
+	if err := p.objs.Counters.Lookup(i, &per); err != nil {
 		return 0
 	}
 	var n uint64
@@ -236,4 +242,41 @@ func (p *Probe) RingbufFull() uint64 {
 		n += v
 	}
 	return n
+}
+
+// RingbufFull returns how many events the kernel dropped because remora
+// fell behind.
+func (p *Probe) RingbufFull() uint64 { return p.counter(0) }
+
+// Skipped returns how many hook runs ended early because the container is
+// on the "don't record" list.
+func (p *Probe) Skipped() uint64 { return p.counter(1) }
+
+// SetSkip makes the hooks ignore exactly these cgroup IDs. It works after
+// remora has dropped its capabilities on Linux 6.5 and newer, where only
+// creating maps and loading programs need CAP_BPF.
+func (p *Probe) SetSkip(ids map[uint64]bool) error {
+	var stale []uint64
+	var k uint64
+	var v uint8
+	it := p.objs.Skip.Iterate()
+	for it.Next(&k, &v) {
+		if !ids[k] {
+			stale = append(stale, k)
+		}
+	}
+	if err := it.Err(); err != nil {
+		return err
+	}
+	for _, k := range stale {
+		if err := p.objs.Skip.Delete(k); err != nil && !errors.Is(err, ebpf.ErrKeyNotExist) {
+			return err
+		}
+	}
+	for id := range ids {
+		if err := p.objs.Skip.Put(id, uint8(1)); err != nil {
+			return err
+		}
+	}
+	return nil
 }

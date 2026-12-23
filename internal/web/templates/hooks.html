@@ -22,5 +22,23 @@
       <tr><td>Batches that failed to save</td><td class="num">{{.Status.WriteErrors}}</td></tr>
     </tbody>
   </table>
+
+  <h2>Not recorded (your setting)</h2>
+  {{if .Settings.DontRecord}}
+  <p class="sub">{{range $i, $n := .Settings.DontRecord}}{{if $i}}, {{end}}{{$n}}{{end}}.
+  {{if .Status.SkipInKernel}}The hooks skip these containers in the kernel: {{.Status.KernelSkipped}} runs skipped so far{{if .Status.RemoraSkipped}}, and {{.Status.RemoraSkipped}} events dropped by remora while a change reached the kernel{{end}}.
+  {{else}}The kernel refused updates to the skip table, so remora drops these containers' events itself: {{.Status.RemoraSkipped}} so far.{{end}}
+  Change this on the <a href="/settings">settings page</a>.</p>
+  {{else}}<p class="sub">Every container is recorded. You can exclude some on the <a href="/settings">settings page</a>.</p>{{end}}
+
+  <h2>The Docker host</h2>
+  <p class="sub">remora names connections to the host after the container serving that port. It learns the host's addresses from host-network containers' traffic and from Docker's network gateways{{if .Settings.HostAddrs}}, plus the ones you added in settings{{end}}.</p>
+  {{if .Status.HostAddrs}}<p class="sub">Learned addresses: {{range $i, $a := .Status.HostAddrs}}{{if $i}}, {{end}}<code>{{$a}}</code>{{end}}</p>{{else}}<p class="sub">No host addresses learned yet.</p>{{end}}
+  {{if .Status.Listeners}}
+  <table>
+    <thead><tr><th>Host port</th><th>Served by</th></tr></thead>
+    <tbody>{{range .Status.Listeners}}<tr><td>tcp {{.Port}}</td><td>{{.Container}}</td></tr>{{end}}</tbody>
+  </table>
+  {{end}}
 </section>
 {{end}}

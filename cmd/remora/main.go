@@ -10,7 +10,9 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"slices"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 	_ "time/tzdata" // TZ works in the scratch image
@@ -21,6 +23,7 @@ import (
 	"github.com/DrSlifer/remora/internal/docker"
 	"github.com/DrSlifer/remora/internal/privdrop"
 	"github.com/DrSlifer/remora/internal/probe"
+	"github.com/DrSlifer/remora/internal/settings"
 	"github.com/DrSlifer/remora/internal/store"
 	"github.com/DrSlifer/remora/internal/web"
 )
@@ -108,6 +111,11 @@ func run(log *slog.Logger) error {
 	}
 	defer db.Close()
 
+	set, err := settings.Load(ctx, db)
+	if err != nil {
+		return err
+	}
+
 	dc, err := docker.New(cfg.DockerHost)
 	if err != nil {
 		return err
@@ -124,7 +132,10 @@ func run(log *slog.Logger) error {
 
 	resolver := cgroups.NewResolver(cfg.CgroupDir)
 	resolver.Scan()
-	col := &collect.Collector{Cgroups: resolver, Docker: index, Sink: db, Log: log}
+	col := &collect.Collector{Cgroups: resolver, Docker: index, Sink: db, Log: log, Settings: set.Get}
+	skips := &skipper{probe: p, index: index, resolver: resolver, settings: set, log: log}
+	skips.sync()
+	set.OnChange(func(settings.Settings) { skips.sync() })
 
 	secret, err := db.GetMeta(ctx, "session_secret")
 	if err != nil {
@@ -152,6 +163,22 @@ func run(log *slog.Logger) error {
 			Unattributed: col.Stats.Unattributed.Load(),
 			WriteErrors:  col.Stats.WriteErrors.Load(),
 			Hooks:        p.Stats(),
+
+			SkipInKernel:  !skips.failed.Load(),
+			KernelSkipped: p.Skipped(),
+			RemoraSkipped: col.Stats.Skipped.Load(),
+		}
+		host := col.Host()
+		for _, a := range host.Addrs {
+			s.HostAddrs = append(s.HostAddrs, a.String())
+		}
+		for _, l := range host.Listeners {
+			s.Listeners = append(s.Listeners, web.HostListener{Port: l.Port, Container: l.Container})
+		}
+		for _, o := range index.Owners() {
+			if o.Running && !slices.Contains(s.Known, o.Label) {
+				s.Known = append(s.Known, o.Label)
+			}
 		}
 		for k := probe.Connect; k <= probe.HTTP; k++ {
 			s.Events = append(s.Events, web.EventCount{Kind: k.String(), Count: col.Stats.Events[k].Load()})
@@ -163,13 +190,14 @@ func run(log *slog.Logger) error {
 	}
 	srv := &http.Server{
 		Addr:              cfg.Listen,
-		Handler:           web.New(db, auth, status, log),
+		Handler:           web.New(db, set, auth, status, log),
 		ReadHeaderTimeout: 10 * time.Second,
 	}
 
 	events := make(chan probe.Event, 8192)
 	var wg sync.WaitGroup
-	wg.Go(func() { index.Run(ctx, resolver.Scan) })
+	wg.Go(func() { index.Run(ctx, func() { resolver.Scan(); skips.sync() }) })
+	wg.Go(func() { skips.run(ctx) })
 	wg.Go(func() { col.Run(ctx, events) })
 	wg.Go(func() { prune(ctx, db, log) })
 	go read(p, events, log)
@@ -244,6 +272,60 @@ func prune(ctx context.Context, db *store.Store, log *slog.Logger) {
 		case <-ctx.Done():
 			return
 		case <-t.C:
+		}
+	}
+}
+
+// skipper keeps the kernel's "don't record" table equal to the cgroups of
+// the containers named in the settings.
+type skipper struct {
+	probe    *probe.Probe
+	index    *docker.Index
+	resolver *cgroups.Resolver
+	settings *settings.Manager
+	log      *slog.Logger
+
+	mu     sync.Mutex
+	failed atomic.Bool // the kernel refused an update; remora filters in userspace
+}
+
+func (s *skipper) sync() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	set := s.settings.Get()
+	ids := map[uint64]bool{}
+	if len(set.DontRecord) > 0 {
+		for _, o := range s.index.Owners() {
+			if set.Skips(o.Label, o.Name) {
+				for _, ino := range s.resolver.Inodes(o.ContainerID) {
+					ids[ino] = true
+				}
+			}
+		}
+	}
+	if err := s.probe.SetSkip(ids); err != nil {
+		if !s.failed.Swap(true) {
+			s.log.Warn("the kernel refused an update to the don't-record table; remora will drop those containers' events itself", "err", err)
+		}
+		return
+	}
+	if s.failed.Swap(false) {
+		s.log.Info("the don't-record table updates again")
+	}
+}
+
+// run resyncs every 30 seconds, for containers that started between
+// Docker events.
+func (s *skipper) run(ctx context.Context) {
+	t := time.NewTicker(30 * time.Second)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+			s.resolver.Scan()
+			s.sync()
 		}
 	}
 }

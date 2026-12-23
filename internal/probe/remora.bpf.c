@@ -21,6 +21,7 @@ char LICENSE[] SEC("license") = "Dual MIT/GPL";
 #define SKF_CONNECTED 1 /* daddr/dport came from connect() or sendmsg() */
 #define SKF_DONE 2      /* TCP: stop looking at this socket's payloads */
 #define SKF_HTTP 4      /* TCP: plain HTTP, keep reading request lines */
+#define SKF_SERVED 8    /* TCP: already looked at as a possible server socket */
 
 /* Per-socket state, freed by the kernel with the socket. */
 struct sk_info {
@@ -37,30 +38,39 @@ struct {
 	__type(value, struct sk_info);
 } socks SEC(".maps");
 
-/* UDP destinations already reported, so a chatty UDP client (DHT, game
- * servers) produces one event per destination every UDP_REPORT_NS, not one
- * per packet. */
-struct udp_key {
+/* Destinations (UDP) and server ports (SERVE) already reported, so a chatty
+ * client or a busy server produces one event per key every REPORT_NS, not one
+ * per packet or connection. */
+struct seen_key {
 	__u64 cgroup;
-	__u8 daddr[16];
-	__u16 dport;
-	__u8 pad[6];
+	__u8 addr[16];
+	__u16 port;
+	__u8 kind;
+	__u8 pad[5];
 };
 
-struct udp_val {
+struct seen_val {
 	__u64 last;
 	__u32 count;
 	__u32 pad;
 };
 
-#define UDP_REPORT_NS (30ULL * 1000000000ULL)
+#define REPORT_NS (30ULL * 1000000000ULL)
 
 struct {
 	__uint(type, BPF_MAP_TYPE_LRU_HASH);
 	__uint(max_entries, 65536);
-	__type(key, struct udp_key);
-	__type(value, struct udp_val);
-} udp_seen SEC(".maps");
+	__type(key, struct seen_key);
+	__type(value, struct seen_val);
+} seen SEC(".maps");
+
+/* Cgroups of containers on the "don't record" list, kept current by remora. */
+struct {
+	__uint(type, BPF_MAP_TYPE_HASH);
+	__uint(max_entries, 4096);
+	__type(key, __u64);
+	__type(value, __u8);
+} skip SEC(".maps");
 
 struct {
 	__uint(type, BPF_MAP_TYPE_RINGBUF);
@@ -85,6 +95,15 @@ static __always_inline void count(__u32 c)
 		*v += 1; /* per-CPU slot: no atomics needed */
 }
 
+static __always_inline int skipped(__u64 cg)
+{
+	if (bpf_map_lookup_elem(&skip, &cg)) {
+		count(CNT_SKIPPED);
+		return 1;
+	}
+	return 0;
+}
+
 static __always_inline void set_v4(__u8 *dst, __u32 ip4)
 {
 	__builtin_memset(dst, 0, 10);
@@ -93,7 +112,27 @@ static __always_inline void set_v4(__u8 *dst, __u32 ip4)
 	__builtin_memcpy(dst + 12, &ip4, 4);
 }
 
-static __always_inline void emit_conn(void *ctx, __u64 cookie, const __u8 *daddr,
+/* first_or_due reports whether key should produce an event now, and returns
+ * how many times it was seen since the last event. */
+static __always_inline __u32 first_or_due(struct seen_key *k)
+{
+	__u64 now = bpf_ktime_get_ns();
+	struct seen_val *v = bpf_map_lookup_elem(&seen, k);
+	if (!v) {
+		struct seen_val nv = {.last = now, .count = 0};
+		bpf_map_update_elem(&seen, k, &nv, BPF_ANY);
+		return 1;
+	}
+	__u32 n = __sync_fetch_and_add(&v->count, 1) + 1;
+	if (now - v->last > REPORT_NS) {
+		v->last = now;
+		v->count = 0;
+		return n;
+	}
+	return 0;
+}
+
+static __always_inline void emit_conn(__u64 cg, __u64 cookie, const __u8 *daddr,
 				      __u16 dport, __u8 proto, __u32 n)
 {
 	struct conn_ev *e = bpf_ringbuf_reserve(&events, sizeof(*e), 0);
@@ -102,9 +141,10 @@ static __always_inline void emit_conn(void *ctx, __u64 cookie, const __u8 *daddr
 		return;
 	}
 	e->ts = bpf_ktime_get_ns();
-	e->cgroup = bpf_get_current_cgroup_id();
+	e->cgroup = cg;
 	e->cookie = cookie;
 	__builtin_memcpy(e->daddr, daddr, 16);
+	__builtin_memset(e->saddr, 0, 16);
 	e->type = EV_CONNECT;
 	e->count = n;
 	e->dport = dport;
@@ -117,6 +157,10 @@ static __always_inline void emit_conn(void *ctx, __u64 cookie, const __u8 *daddr
  * rewrites the destination. */
 static __always_inline void on_addr(struct bpf_sock_addr *ctx, int v6, int is_connect)
 {
+	__u64 cg = bpf_get_current_cgroup_id();
+	if (skipped(cg))
+		return;
+
 	__u8 daddr[16];
 	if (v6) {
 		__u32 a0 = ctx->user_ip6[0], a1 = ctx->user_ip6[1];
@@ -144,30 +188,20 @@ static __always_inline void on_addr(struct bpf_sock_addr *ctx, int v6, int is_co
 	__u64 cookie = bpf_get_socket_cookie(ctx);
 	if (proto == IPPROTO_TCP) {
 		if (is_connect)
-			emit_conn(ctx, cookie, daddr, dport, proto, 1);
+			emit_conn(cg, cookie, daddr, dport, proto, 1);
 		return;
 	}
 	if (proto != IPPROTO_UDP)
 		return;
 
-	struct udp_key k = {};
-	k.cgroup = bpf_get_current_cgroup_id();
-	__builtin_memcpy(k.daddr, daddr, 16);
-	k.dport = dport;
-	__u64 now = bpf_ktime_get_ns();
-	struct udp_val *v = bpf_map_lookup_elem(&udp_seen, &k);
-	if (!v) {
-		struct udp_val nv = {.last = now, .count = 0};
-		bpf_map_update_elem(&udp_seen, &k, &nv, BPF_ANY);
-		emit_conn(ctx, cookie, daddr, dport, proto, 1);
-		return;
-	}
-	__u32 n = __sync_fetch_and_add(&v->count, 1) + 1;
-	if (now - v->last > UDP_REPORT_NS) {
-		v->last = now;
-		v->count = 0;
-		emit_conn(ctx, cookie, daddr, dport, proto, n);
-	}
+	struct seen_key k = {};
+	k.cgroup = cg;
+	__builtin_memcpy(k.addr, daddr, 16);
+	k.port = dport;
+	k.kind = EV_CONNECT;
+	__u32 n = first_or_due(&k);
+	if (n)
+		emit_conn(cg, cookie, daddr, dport, proto, n);
 }
 
 SEC("cgroup/connect4")
@@ -198,8 +232,8 @@ int sendmsg6(struct bpf_sock_addr *ctx)
 	return 1;
 }
 
-static __always_inline void emit_data(struct __sk_buff *skb, __u32 type, __u32 poff,
-				      const __u8 *daddr, __u16 dport, __u8 proto)
+static __always_inline void emit_data(struct __sk_buff *skb, __u64 cg, __u32 type, __u32 poff,
+				      const __u8 *daddr, __u16 dport, const __u8 *saddr, __u8 proto)
 {
 	struct data_ev *e = bpf_ringbuf_reserve(&events, sizeof(*e), 0);
 	if (!e) {
@@ -207,9 +241,10 @@ static __always_inline void emit_data(struct __sk_buff *skb, __u32 type, __u32 p
 		return;
 	}
 	e->h.ts = bpf_ktime_get_ns();
-	e->h.cgroup = bpf_skb_cgroup_id(skb);
+	e->h.cgroup = cg;
 	e->h.cookie = bpf_get_socket_cookie(skb);
 	__builtin_memcpy(e->h.daddr, daddr, 16);
+	__builtin_memcpy(e->h.saddr, saddr, 16);
 	e->h.type = type;
 	e->h.count = 1;
 	e->h.dport = dport;
@@ -245,14 +280,18 @@ static __always_inline int is_method(const __u8 *h)
 
 static __always_inline void on_skb(struct __sk_buff *skb, int out)
 {
+	__u64 cg = bpf_skb_cgroup_id(skb);
+	if (skipped(cg))
+		return;
+
 	__u32 off;
 	__u8 proto;
-	__u8 daddr[16];
+	__u8 src[16], dst[16];
 
 	if (skb->protocol == bpf_htons(ETH_P_IP)) {
 		__u8 vihl;
 		__u16 frag;
-		__u32 a;
+		__u32 a[2];
 		if (bpf_skb_load_bytes(skb, 0, &vihl, 1))
 			return;
 		off = (vihl & 0x0f) * 4;
@@ -262,14 +301,15 @@ static __always_inline void on_skb(struct __sk_buff *skb, int out)
 			return; /* not the first fragment: no transport header */
 		if (bpf_skb_load_bytes(skb, 9, &proto, 1))
 			return;
-		if (bpf_skb_load_bytes(skb, out ? 16 : 12, &a, 4))
+		if (bpf_skb_load_bytes(skb, 12, a, 8))
 			return;
-		set_v4(daddr, a);
+		set_v4(src, a[0]);
+		set_v4(dst, a[1]);
 	} else if (skb->protocol == bpf_htons(ETH_P_IPV6)) {
 		off = 40; /* extension headers are not followed */
 		if (bpf_skb_load_bytes(skb, 6, &proto, 1))
 			return;
-		if (bpf_skb_load_bytes(skb, out ? 24 : 8, daddr, 16))
+		if (bpf_skb_load_bytes(skb, 8, src, 16) || bpf_skb_load_bytes(skb, 24, dst, 16))
 			return;
 	} else {
 		return;
@@ -289,8 +329,8 @@ static __always_inline void on_skb(struct __sk_buff *skb, int out)
 
 	if (proto == IPPROTO_UDP) {
 		if (!out) {
-			if (sport == 53) /* daddr holds the replying server here */
-				emit_data(skb, EV_DNS_REPLY, off + 8, daddr, sport, proto);
+			if (sport == 53)
+				emit_data(skb, cg, EV_DNS_REPLY, off + 8, src, sport, dst, proto);
 			return;
 		}
 		struct sk_info *si = 0;
@@ -301,18 +341,59 @@ static __always_inline void on_skb(struct __sk_buff *skb, int out)
 			 * hook, so trust what the app asked for. */
 			if (si->dport != 53 && dport != 53)
 				return;
-			emit_data(skb, EV_DNS_QUERY, off + 8, si->daddr, si->dport, proto);
+			emit_data(skb, cg, EV_DNS_QUERY, off + 8, si->daddr, si->dport, src, proto);
 		} else if (dport == 53) {
-			emit_data(skb, EV_DNS_QUERY, off + 8, daddr, dport, proto);
+			emit_data(skb, cg, EV_DNS_QUERY, off + 8, dst, dport, src, proto);
 		}
 		return;
 	}
 
-	/* TCP: only outgoing payloads, and only until the socket is classified. */
-	if (!out || !sk)
+	if (!sk)
 		return;
 	struct sk_info *si = bpf_sk_storage_get(&socks, sk, 0, BPF_SK_STORAGE_GET_F_CREATE);
-	if (!si || (si->flags & SKF_DONE))
+	if (!si)
+		return;
+
+	if (!out) {
+		/* A TCP socket that never called connect() and receives data is
+		 * the server end of a connection. Report its port once per socket,
+		 * and once per REPORT_NS per container and port. Ports in Linux's
+		 * default ephemeral range are skipped: those are client sockets
+		 * that were opened before remora started. */
+		if (si->flags & (SKF_CONNECTED | SKF_SERVED))
+			return;
+		si->flags |= SKF_SERVED;
+		if (dport >= 32768 && dport <= 60999)
+			return;
+		struct seen_key k = {};
+		k.cgroup = cg;
+		__builtin_memcpy(k.addr, dst, 16);
+		k.port = dport;
+		k.kind = EV_SERVE;
+		__u32 n = first_or_due(&k);
+		if (!n)
+			return;
+		struct conn_ev *e = bpf_ringbuf_reserve(&events, sizeof(*e), 0);
+		if (!e) {
+			count(CNT_RINGBUF_FULL);
+			return;
+		}
+		e->ts = bpf_ktime_get_ns();
+		e->cgroup = cg;
+		e->cookie = bpf_get_socket_cookie(skb);
+		__builtin_memcpy(e->daddr, dst, 16);
+		__builtin_memcpy(e->saddr, src, 16);
+		e->type = EV_SERVE;
+		e->count = n;
+		e->dport = dport;
+		e->proto = proto;
+		__builtin_memset(e->pad, 0, sizeof(e->pad));
+		bpf_ringbuf_submit(e, 0);
+		return;
+	}
+
+	/* Outgoing TCP: look at payloads until the socket is classified. */
+	if (si->flags & SKF_DONE)
 		return;
 	__u8 doff;
 	if (bpf_skb_load_bytes(skb, off + 12, &doff, 1))
@@ -324,21 +405,21 @@ static __always_inline void on_skb(struct __sk_buff *skb, int out)
 	if (bpf_skb_load_bytes(skb, p, h, 6))
 		return;
 
-	const __u8 *dst = daddr;
+	const __u8 *d = dst;
 	__u16 dp = dport;
 	if (si->flags & SKF_CONNECTED) {
-		dst = si->daddr;
+		d = si->daddr;
 		dp = si->dport;
 	}
 	if (h[0] == 0x16 && h[1] == 0x03) {
 		if (h[5] == 0x01) /* ClientHello; ServerHello (2) means we're the server */
-			emit_data(skb, EV_TLS, p, dst, dp, proto);
+			emit_data(skb, cg, EV_TLS, p, d, dp, src, proto);
 		si->flags |= SKF_DONE;
 		return;
 	}
 	if (is_method(h)) {
 		si->flags |= SKF_HTTP;
-		emit_data(skb, EV_HTTP, p, dst, dp, proto);
+		emit_data(skb, cg, EV_HTTP, p, d, dp, src, proto);
 		return;
 	}
 	if (!(si->flags & SKF_HTTP))

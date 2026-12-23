@@ -12,11 +12,13 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
 
 	"github.com/DrSlifer/remora/internal/probe"
+	"github.com/DrSlifer/remora/internal/settings"
 	"github.com/DrSlifer/remora/internal/store"
 )
 
@@ -29,6 +31,13 @@ type Store interface {
 	Lookups(ctx context.Context, f store.Filter) ([]store.Lookup, error)
 	Requests(ctx context.Context, f store.Filter) ([]store.Request, error)
 	Containers(ctx context.Context) ([]string, error)
+	Projects(ctx context.Context) ([]string, error)
+}
+
+// Settings is the part of settings.Manager the UI uses.
+type Settings interface {
+	Get() settings.Settings
+	Save(ctx context.Context, s settings.Settings) error
 }
 
 // Status describes what remora is doing, for the footer and the hooks page.
@@ -42,6 +51,21 @@ type Status struct {
 	LastWrite    time.Time
 	Hooks        []probe.HookStat
 	Events       []EventCount
+	// SkipInKernel is false when the kernel refused updates to the "don't
+	// record" table and remora filters those containers itself.
+	SkipInKernel  bool
+	KernelSkipped uint64 // hook runs that ended early for "don't record" containers
+	RemoraSkipped uint64 // events from those containers that reached remora anyway
+	HostAddrs     []string
+	Listeners     []HostListener
+	// Known lists the containers Docker reports running, for the settings page.
+	Known []string
+}
+
+// HostListener is a TCP port a host-network container serves on.
+type HostListener struct {
+	Port      uint16
+	Container string
 }
 
 // EventCount is how many events of one kind arrived since start.
@@ -52,12 +76,13 @@ type EventCount struct {
 
 // Server is the HTTP handler.
 type Server struct {
-	store  Store
-	auth   *Auth // nil when REMORA_AUTH=none
-	status func() Status
-	log    *slog.Logger
-	tmpl   map[string]*template.Template
-	mux    *http.ServeMux
+	store    Store
+	settings Settings
+	auth     *Auth // nil when REMORA_AUTH=none
+	status   func() Status
+	log      *slog.Logger
+	tmpl     map[string]*template.Template
+	mux      *http.ServeMux
 }
 
 // option is one entry in a filter dropdown.
@@ -69,6 +94,10 @@ var scopeOpts = []option{
 	{"", "Leaving Docker"},
 	{store.ScopeExternal, "Internet"},
 	{store.ScopeLAN, "LAN"},
+	{store.ScopeCGNAT, "Tailscale / CGNAT"},
+	{store.ScopeLinkLocal, "Link-local"},
+	{store.ScopeMulticast, "Multicast"},
+	{store.ScopeBroadcast, "Broadcast"},
 	{store.ScopeInternal, "Other containers"},
 	{store.ScopeHost, "Docker host"},
 	{store.ScopeDockerDNS, "Docker DNS"},
@@ -79,7 +108,7 @@ var scopeOpts = []option{
 func scopesFor(v string) []string {
 	switch v {
 	case "":
-		return []string{store.ScopeExternal, store.ScopeLAN}
+		return []string{store.ScopeExternal, store.ScopeLAN, store.ScopeCGNAT, store.ScopeLinkLocal}
 	case "all":
 		return nil
 	}
@@ -96,8 +125,8 @@ func validScope(v string) bool {
 }
 
 // New builds the server. auth may be nil to disable login.
-func New(st Store, auth *Auth, status func() Status, log *slog.Logger) *Server {
-	s := &Server{store: st, auth: auth, status: status, log: log, mux: http.NewServeMux()}
+func New(st Store, set Settings, auth *Auth, status func() Status, log *slog.Logger) *Server {
+	s := &Server{store: st, settings: set, auth: auth, status: status, log: log, mux: http.NewServeMux()}
 	s.tmpl = map[string]*template.Template{}
 	funcs := template.FuncMap{
 		"hue":       hue,
@@ -113,8 +142,10 @@ func New(st Store, auth *Auth, status func() Status, log *slog.Logger) *Server {
 		"perRun":    perRun,
 		"rangeOpt":  func() []string { return []string{"1h", "24h", "7d"} },
 		"scopeOpts": func() []option { return scopeOpts },
+		"has":       slices.Contains[[]string],
+		"pickText":  pickText,
 	}
-	for _, page := range []string{"connections", "dns", "requests", "hooks", "login"} {
+	for _, page := range []string{"connections", "dns", "requests", "hooks", "settings", "login"} {
 		s.tmpl[page] = template.Must(template.New("").Funcs(funcs).ParseFS(assets, "templates/layout.html", "templates/"+page+".html"))
 	}
 	static, _ := fs.Sub(assets, "static")
@@ -127,6 +158,8 @@ func New(st Store, auth *Auth, status func() Status, log *slog.Logger) *Server {
 	s.mux.Handle("GET /dns", s.protect(s.dns))
 	s.mux.Handle("GET /requests", s.protect(s.requests))
 	s.mux.Handle("GET /hooks", s.protect(s.hooks))
+	s.mux.Handle("GET /settings", s.protect(s.settingsPage))
+	s.mux.Handle("POST /settings", s.protect(s.settingsSave))
 	s.mux.Handle("GET /api/connections", s.protect(s.apiConnections))
 	s.mux.Handle("GET /api/dns", s.protect(s.apiDNS))
 	s.mux.Handle("GET /api/requests", s.protect(s.apiRequests))
@@ -138,8 +171,12 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("X-Frame-Options", "DENY")
 	w.Header().Set("Referrer-Policy", "same-origin")
 	w.Header().Set("Content-Security-Policy", "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:")
-	s.mux.ServeHTTP(w, r)
+	// Rejects form posts from other sites, which matters most with
+	// REMORA_AUTH=none, where no session cookie stands in the way.
+	crossOrigin.Handler(s.mux).ServeHTTP(w, r)
 }
+
+var crossOrigin = http.NewCrossOriginProtection()
 
 func (s *Server) protect(h http.HandlerFunc) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -156,26 +193,57 @@ func (s *Server) protect(h http.HandlerFunc) http.Handler {
 }
 
 type pageData struct {
-	Page       string
-	Auth       bool
-	Status     Status
-	Error      string
-	Next       string
-	Filter     filterView
-	Containers []string
-	Conns      []store.Conn
-	Lookups    []store.Lookup
-	Requests   []store.Request
-	OlderURL   string
+	Page           string
+	Auth           bool
+	Status         Status
+	Error          string
+	Next           string
+	Filter         filterView
+	Containers     []string
+	Projects       []string
+	Rows           []settingsRow
+	Stopped        int  // rows for containers that aren't running
+	StoppedChecked bool // a stopped container has a box ticked, so open its section
+	Settings       settings.Settings
+	Saved          bool
+	Conns          []store.Conn
+	Lookups        []store.Lookup
+	Requests       []store.Request
+	OlderURL       string
 }
 
 type filterView struct {
-	Container, Text, Scope, Range string
-	Live                          bool
+	Containers   []string
+	CMode        string // "only" or "hide"
+	Projects     []string
+	PMode        string
+	Text, Scope  string
+	Range        string
+	Live         bool
+	ShowHidden   bool
+	HiddenNow    []string // containers left out by the "hidden by default" setting
+	ShowHiddenAt string   // link that shows them
 }
 
 // Active reports whether any filter beyond the time range is set.
-func (f filterView) Active() bool { return f.Container != "" || f.Text != "" || f.Scope != "" }
+func (f filterView) Active() bool {
+	return len(f.Containers) > 0 || len(f.Projects) > 0 || f.Text != "" || f.Scope != ""
+}
+
+// pickText summarises a checklist filter for its button.
+func pickText(all string, picked []string, mode string) string {
+	if len(picked) == 0 {
+		return all
+	}
+	verb := "Only"
+	if mode == "hide" {
+		verb = "Hiding"
+	}
+	if len(picked) <= 2 {
+		return verb + ": " + strings.Join(picked, ", ")
+	}
+	return verb + ": " + picked[0] + " and " + strconv.Itoa(len(picked)-1) + " more"
+}
 
 func (s *Server) currentStatus() Status {
 	if s.status == nil {
@@ -196,14 +264,33 @@ func (s *Server) render(w http.ResponseWriter, page string, d pageData) {
 
 var ranges = map[string]time.Duration{"1h": time.Hour, "24h": 24 * time.Hour, "7d": 7 * 24 * time.Hour}
 
-func parseFilter(r *http.Request) (filterView, store.Filter) {
+func (s *Server) parseFilter(r *http.Request) (filterView, store.Filter) {
 	q := r.URL.Query()
+	clean := func(vals []string) []string {
+		var out []string
+		for _, v := range vals {
+			if v = strings.TrimSpace(v); v != "" && !slices.Contains(out, v) {
+				out = append(out, v)
+			}
+		}
+		return out
+	}
+	mode := func(v string) string {
+		if v == "hide" {
+			return "hide"
+		}
+		return "only"
+	}
 	fv := filterView{
-		Container: q.Get("container"),
-		Text:      strings.TrimSpace(q.Get("q")),
-		Scope:     q.Get("scope"),
-		Range:     q.Get("range"),
-		Live:      q.Get("live") == "1",
+		Containers: clean(q["container"]),
+		CMode:      mode(q.Get("cmode")),
+		Projects:   clean(q["project"]),
+		PMode:      mode(q.Get("pmode")),
+		Text:       strings.TrimSpace(q.Get("q")),
+		Scope:      q.Get("scope"),
+		Range:      q.Get("range"),
+		Live:       q.Get("live") == "1",
+		ShowHidden: q.Get("showhidden") == "1",
 	}
 	if !validScope(fv.Scope) {
 		fv.Scope = ""
@@ -211,8 +298,26 @@ func parseFilter(r *http.Request) (filterView, store.Filter) {
 	if _, ok := ranges[fv.Range]; !ok {
 		fv.Range = "24h"
 	}
-	f := store.Filter{Container: fv.Container, Text: fv.Text, Scopes: scopesFor(fv.Scope),
-		Since: time.Now().Add(-ranges[fv.Range]), Limit: 200}
+	f := store.Filter{
+		Containers: fv.Containers, ExcludeContainers: fv.CMode == "hide",
+		Projects: fv.Projects, ExcludeProjects: fv.PMode == "hide",
+		Text: fv.Text, Scopes: scopesFor(fv.Scope), Since: time.Now().Add(-ranges[fv.Range]), Limit: 200,
+	}
+	// Hidden containers stay out unless asked for: by "show hidden", or by
+	// picking them with "only these".
+	if s.settings != nil && !fv.ShowHidden {
+		for _, h := range s.settings.Get().Hidden {
+			if fv.CMode == "only" && slices.Contains(fv.Containers, h) {
+				continue
+			}
+			if fv.CMode == "only" && len(fv.Containers) > 0 {
+				continue // an explicit pick already leaves it out
+			}
+			fv.HiddenNow = append(fv.HiddenNow, h)
+		}
+		f.Hide = fv.HiddenNow
+		fv.ShowHiddenAt = withQuery(r.URL, "showhidden", "1")
+	}
 	if b, err := strconv.ParseInt(q.Get("before"), 10, 64); err == nil {
 		f.Before = b
 	}
@@ -223,9 +328,10 @@ func parseFilter(r *http.Request) (filterView, store.Filter) {
 }
 
 func (s *Server) page(w http.ResponseWriter, r *http.Request, name string, fill func(*pageData, store.Filter) (int, int64, error)) {
-	fv, f := parseFilter(r)
+	fv, f := s.parseFilter(r)
 	d := pageData{Filter: fv}
 	d.Containers, _ = s.store.Containers(r.Context())
+	d.Projects, _ = s.store.Projects(r.Context())
 	n, lastID, err := fill(&d, f)
 	if err != nil {
 		s.fail(w, err)
@@ -274,8 +380,73 @@ func (s *Server) requests(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) hooks(w http.ResponseWriter, r *http.Request) {
-	fv, _ := parseFilter(r)
-	s.render(w, "hooks", pageData{Filter: fv})
+	fv, _ := s.parseFilter(r)
+	d := pageData{Filter: fv}
+	if s.settings != nil {
+		d.Settings = s.settings.Get()
+	}
+	s.render(w, "hooks", d)
+}
+
+type settingsRow struct {
+	Name         string
+	Hidden, Skip bool
+	Running      bool
+}
+
+func (s *Server) settingsPage(w http.ResponseWriter, r *http.Request) {
+	s.renderSettings(w, r, "")
+}
+
+func (s *Server) renderSettings(w http.ResponseWriter, r *http.Request, errMsg string) {
+	fv, _ := s.parseFilter(r)
+	set := s.settings.Get()
+	st := s.currentStatus()
+	names := map[string]bool{}
+	for _, n := range st.Known {
+		names[n] = true
+	}
+	logged, _ := s.store.Containers(r.Context())
+	var all []string
+	for _, n := range slices.Concat(st.Known, logged, set.Hidden, set.DontRecord) {
+		if !slices.Contains(all, n) {
+			all = append(all, n)
+		}
+	}
+	slices.Sort(all)
+	d := pageData{Filter: fv, Settings: set, Saved: r.URL.Query().Get("saved") == "1", Error: errMsg}
+	for _, n := range all {
+		row := settingsRow{Name: n, Hidden: slices.Contains(set.Hidden, n),
+			Skip: slices.Contains(set.DontRecord, n), Running: names[n]}
+		if !row.Running {
+			d.Stopped++
+			d.StoppedChecked = d.StoppedChecked || row.Hidden || row.Skip
+		}
+		d.Rows = append(d.Rows, row)
+	}
+	if errMsg != "" {
+		w.WriteHeader(http.StatusBadRequest)
+	}
+	s.render(w, "settings", d)
+}
+
+func (s *Server) settingsSave(w http.ResponseWriter, r *http.Request) {
+	if err := r.ParseForm(); err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	set := s.settings.Get()
+	set.Hidden = r.PostForm["hide"]
+	set.DontRecord = r.PostForm["skip"]
+	set.RecordLocalhost = r.PostForm.Get("localhost") == "1"
+	set.HostAddrs = strings.FieldsFunc(r.PostForm.Get("host_addrs"), func(c rune) bool {
+		return c == ',' || c == ' ' || c == '\n' || c == '\r' || c == '\t'
+	})
+	if err := s.settings.Save(r.Context(), set); err != nil {
+		s.renderSettings(w, r, "Not saved: "+err.Error())
+		return
+	}
+	http.Redirect(w, r, "/settings?saved=1", http.StatusSeeOther)
 }
 
 type apiConn struct {
@@ -323,7 +494,7 @@ type apiRequest struct {
 }
 
 func (s *Server) apiConnections(w http.ResponseWriter, r *http.Request) {
-	_, f := parseFilter(r)
+	_, f := s.parseFilter(r)
 	conns, err := s.store.Conns(r.Context(), f)
 	if err != nil {
 		s.fail(w, err)
@@ -338,7 +509,7 @@ func (s *Server) apiConnections(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) apiDNS(w http.ResponseWriter, r *http.Request) {
-	_, f := parseFilter(r)
+	_, f := s.parseFilter(r)
 	ls, err := s.store.Lookups(r.Context(), f)
 	if err != nil {
 		s.fail(w, err)
@@ -353,7 +524,7 @@ func (s *Server) apiDNS(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) apiRequests(w http.ResponseWriter, r *http.Request) {
-	_, f := parseFilter(r)
+	_, f := s.parseFilter(r)
 	rs, err := s.store.Requests(r.Context(), f)
 	if err != nil {
 		s.fail(w, err)
@@ -440,6 +611,8 @@ func howNamed(source string) string {
 		return "this container's earlier DNS lookup"
 	case store.NameContainer:
 		return "Docker's list of containers"
+	case store.NameProtocol:
+		return "the well-known protocol on this port"
 	}
 	return ""
 }
@@ -458,6 +631,14 @@ func scopeText(scope string) string {
 		return "inside"
 	case store.ScopeDockerDNS:
 		return "Docker DNS"
+	case store.ScopeCGNAT:
+		return "Tailscale / CGNAT"
+	case store.ScopeLinkLocal:
+		return "link-local"
+	case store.ScopeMulticast:
+		return "multicast"
+	case store.ScopeBroadcast:
+		return "broadcast"
 	}
 	return scope
 }

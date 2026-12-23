@@ -40,7 +40,7 @@ committed, so the image stays `FROM scratch` and builds without clang.
 | `cgroup/connect4`, `connect6` | every TCP connection and connected UDP socket: destination before NAT |
 | `cgroup/sendmsg4`, `sendmsg6` | unconnected UDP: destination, counted in the kernel per destination |
 | `cgroup_skb/egress` | DNS queries, TLS ClientHello hostname (SNI), HTTP request line and `Host` |
-| `cgroup_skb/ingress` | DNS replies, with error code and latency |
+| `cgroup_skb/ingress` | DNS replies, with error code and latency; the port of each TCP socket that receives data without having connected (a server port) |
 | `cgroup/sock_release` | bytes and duration per connection (build step 2) |
 
 - Every hook returns 1 ("allow") on every path. Tests cover non-DNS, IPv6,
@@ -81,8 +81,23 @@ committed, so the image stays `FROM scratch` and builds without clang.
   - DNS to a server other than Docker's resolver
   - no name at all
   - new destination: the first time this container contacted this domain or IP
+- Destination types: internet, LAN, Tailscale/CGNAT (`100.64.0.0/10`),
+  link-local, multicast, broadcast, container, Docker host, Docker DNS,
+  inside the container. Broadcast is `255.255.255.255`, a Docker network's
+  broadcast address, or UDP to a private IPv4 address ending in `.255`. The
+  default view shows internet, LAN, Tailscale/CGNAT and link-local.
+- Multicast and broadcast rows are named after the protocol of their port
+  (mDNS, SSDP, WS-Discovery, LLMNR, NetBIOS, DHCP, Plex GDM, BitTorrent local
+  peer discovery). They stay one row per address (decided 2026-12-23).
 - Container-to-container connections: both ends named from Docker's network
-  info and published ports. Internal/external filter, external by default.
+  info. A connection to the Docker host's address is named after the
+  container serving that port: a published port (Docker API), or a port a
+  host-network container serves on (from the ingress hook's server-port
+  reports, which also cover ports opened before remora started; a bind hook
+  would miss those). The host's addresses are learned from host-network
+  containers' packets and the bridge gateways, plus a settings field. TCP
+  connections are classified when they finish (up to 3 s after opening), so
+  a server-port report that arrives meanwhile still applies.
 - Same-container localhost traffic: a settings toggle, off by default. Off
   means it is not recorded at all.
 - Shared-network groups: containers using `network_mode: container:X` shown
@@ -93,6 +108,8 @@ committed, so the image stays `FROM scratch` and builds without clang.
 ## URLs
 
 - Plain HTTP: method, host and path. Query values masked (`?apikey=***`),
+  except short values of paging and sorting keys (`page`, `pageSize`,
+  `limit`, `offset`, `sort`, `sortKey`, `sortDirection`, `order`).
   `user:pass@` stripped. Headers and bodies never stored.
 - HTTPS: hostname, port, IP, connection count and bytes. The path is
   encrypted before it leaves the app.
@@ -113,10 +130,17 @@ committed, so the image stays `FROM scratch` and builds without clang.
   24 h, flagged connections.
 - Container page: domains, each expanding into its URLs or its IPs and ports;
   a DNS tab.
-- Connection log: filters for container, compose project, domain, flag,
-  internal/external, port and time range.
-- Settings page (stored in the database): localhost toggle, retention, size
-  cap, MaxMind account ID and key (write-only after saving), MaxMind updates.
+- Connection log: checklist filters for containers and compose projects
+  ("only these" or "hide these", kept in the URL), destination type, text,
+  flag, port and time range.
+- Settings page (stored in the database, applies without a restart): hide by
+  default (still recorded), don't record (the kernel skips those containers'
+  cgroups through a map remora updates after dropping its capabilities, with
+  a userspace filter as fallback), localhost toggle, extra Docker host
+  addresses. Step 2 adds retention, size cap, MaxMind account ID and key
+  (write-only after saving), MaxMind updates.
+- Form posts are protected with Go's cross-origin protection, which matters
+  with `REMORA_AUTH=none`.
 - Hook stats: each hook's run count and time per run
   (`kernel.bpf_stats_enabled=1` needed for the timings).
 - Charts with uPlot, served from the image. Login unchanged.
@@ -135,8 +159,15 @@ committed, so the image stays `FROM scratch` and builds without clang.
    use throwaway containers started with `--cgroup-parent remoratest.slice`
    and a throwaway DNS server; then one hour on Unraid with
    `kernel.bpf_stats_enabled=1`.
-2. Naming, flags, bytes per connection, hourly summaries, the size cap, the
-   settings page and MaxMind.
+   Done 2026-12-22; measured on Unraid: all hooks together about 0.85 s of CPU
+   in the first ~30 minutes (300 ns to 12 µs per run), nothing lost.
+   Step 1.5 (2026-12-23, from that run): destination types, Docker-host
+   naming, filter checklists, the settings page with hide and don't record,
+   unmasked paging keys.
+2. Flags, bytes per connection, UDP counts (drain the kernel's per-destination
+   counters; today a destination is reported at most once per 30 s, so UDP
+   counts are low), hourly summaries, the size cap, retention and MaxMind on
+   the settings page.
 3. Overview and container pages, charts.
 
 ## Known limits

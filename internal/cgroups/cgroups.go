@@ -111,6 +111,20 @@ func (r *Resolver) Lookup(id uint64) (string, bool) {
 	return e.container, ok
 }
 
+// Inodes returns the cgroup IDs (folder inodes) that currently belong to a
+// container, nested folders included.
+func (r *Resolver) Inodes(container string) []uint64 {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	var out []uint64
+	for ino, e := range r.byID {
+		if e.container == container && e.gone.IsZero() {
+			out = append(out, ino)
+		}
+	}
+	return out
+}
+
 // Present returns the IDs of containers that currently have a folder.
 func (r *Resolver) Present() map[string]bool {
 	r.mu.Lock()

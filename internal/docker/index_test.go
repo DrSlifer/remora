@@ -37,14 +37,16 @@ func ctr(id, name, label, net, ip string) Container {
 }
 
 func TestIndexLabelsAndGateways(t *testing.T) {
-	ha := Container{ID: "h", Name: "homeassistant", NetworkMode: "host", Labels: map[string]string{ProjectKey: "home"}}
+	ha := Container{ID: "h", Name: "homeassistant", NetworkMode: "host", Labels: map[string]string{ProjectKey: "home"},
+		Ports: []Port{{Proto: "tcp", Public: 8123}}}
 	src := &fakeSource{
 		cts: []Container{
 			ctr("a", "sonarr", "", "arr", "172.18.0.5"),
 			ctr("b", "immich_server", "immich", "immich", "172.19.0.3"),
 			ha,
 		},
-		nets: []Network{{Name: "arr", Gateways: []netip.Addr{netip.MustParseAddr("172.18.0.1")}}},
+		nets: []Network{{Name: "arr", Gateways: []netip.Addr{netip.MustParseAddr("172.18.0.1")},
+			Subnets: []netip.Prefix{netip.MustParsePrefix("172.18.0.0/16")}}},
 	}
 	x := NewIndex(src, quiet)
 	if err := x.Sync(context.Background()); err != nil {
@@ -64,6 +66,12 @@ func TestIndexLabelsAndGateways(t *testing.T) {
 	o, ok = x.ByID(context.Background(), "h")
 	if !ok || !o.HostNetwork() || o.Project != "home" || o.Label != "homeassistant" {
 		t.Fatalf("by ID = %+v %v", o, ok)
+	}
+	if !x.IsBroadcast(netip.MustParseAddr("172.18.255.255")) || x.IsBroadcast(netip.MustParseAddr("172.18.0.255")) {
+		t.Fatal("broadcast detection wrong")
+	}
+	if o, ok := x.PublishedPort("tcp", 8123); !ok || o.Label != "homeassistant" {
+		t.Fatalf("published port = %+v %v", o, ok)
 	}
 	if (Owner{NetworkMode: "container:abc"}).SharedWith() != "abc" || (Owner{NetworkMode: "arr"}).SharedWith() != "" {
 		t.Fatal("SharedWith wrong")
@@ -113,6 +121,8 @@ func TestClientAgainstFakeEngine(t *testing.T) {
 			json.NewEncoder(w).Encode([]map[string]any{{
 				"Id": "abc", "Names": []string{"/sonarr"}, "Labels": map[string]string{},
 				"HostConfig": map[string]string{"NetworkMode": "arr"},
+				"Ports": []map[string]any{{"PrivatePort": 8989, "PublicPort": 8989, "Type": "tcp", "IP": "0.0.0.0"},
+					{"PrivatePort": 8989, "PublicPort": 8989, "Type": "tcp", "IP": "::"}, {"PrivatePort": 9000, "Type": "tcp"}},
 				"NetworkSettings": map[string]any{"Networks": map[string]any{
 					"arr": map[string]string{"IPAddress": "172.18.0.5", "GlobalIPv6Address": ""}}},
 			}})
@@ -134,12 +144,12 @@ func TestClientAgainstFakeEngine(t *testing.T) {
 	must(t, err)
 	cts, err := c.Containers(context.Background())
 	must(t, err)
-	if len(cts) != 1 || cts[0].Name != "sonarr" || cts[0].NetworkMode != "arr" || cts[0].Networks["arr"].IPv4.String() != "172.18.0.5" {
+	if len(cts) != 1 || cts[0].Name != "sonarr" || cts[0].NetworkMode != "arr" || len(cts[0].Ports) != 1 || cts[0].Ports[0].Public != 8989 || cts[0].Networks["arr"].IPv4.String() != "172.18.0.5" {
 		t.Fatalf("containers = %+v", cts)
 	}
 	nets, err := c.BridgeNetworks(context.Background())
 	must(t, err)
-	if len(nets) != 2 || len(nets[0].Gateways) != 1 || nets[0].Gateways[0].String() != "172.18.0.1" || len(nets[1].Gateways) != 0 {
+	if len(nets) != 2 || len(nets[0].Gateways) != 1 || nets[0].Gateways[0].String() != "172.18.0.1" || nets[0].Subnets[0].String() != "172.18.0.0/16" || len(nets[1].Gateways) != 0 {
 		t.Fatalf("networks = %+v", nets)
 	}
 }

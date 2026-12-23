@@ -1,17 +1,17 @@
-// Package config reads remora's settings from environment variables.
+// Package config reads remora's startup settings from environment
+// variables. Settings that can change while remora runs live on the
+// settings page instead.
 package config
 
 import (
 	"errors"
 	"fmt"
-	"net/netip"
 	"os"
 	"strconv"
 	"strings"
-	"time"
 )
 
-// Config is remora's runtime configuration.
+// Config is remora's startup configuration.
 type Config struct {
 	PUID int
 	PGID int
@@ -22,20 +22,12 @@ type Config struct {
 	Username    string
 	Password    string
 
-	DataDir   string
-	Retention time.Duration
-
+	DataDir    string
 	DockerHost string
 
-	AdGuardURL      string
-	AdGuardUsername string
-	AdGuardPassword string
-	AdGuardPoll     time.Duration
-
-	// HostIPs are the addresses AdGuard sees for this host's NATed traffic.
-	// Empty means auto-detect from the host's interfaces.
-	HostIPs     []netip.Addr
-	MatchWindow time.Duration
+	// CgroupDir is where Docker's cgroup folder (/sys/fs/cgroup/docker on
+	// the host) is mounted. The hooks attach there and nowhere else.
+	CgroupDir string
 }
 
 // Load reads the configuration from the environment.
@@ -63,18 +55,6 @@ func load(getenv func(string) string) (Config, error) {
 		}
 		return n
 	}
-	durVar := func(key string, def time.Duration) time.Duration {
-		v := get(key, "")
-		if v == "" {
-			return def
-		}
-		d, err := time.ParseDuration(v)
-		if err != nil || d <= 0 {
-			errs = append(errs, fmt.Errorf("%s: want a positive duration like 10s, got %q", key, v))
-			return def
-		}
-		return d
-	}
 	secret := func(key string) string {
 		if path := get(key+"_FILE", ""); path != "" {
 			b, err := os.ReadFile(path)
@@ -88,19 +68,14 @@ func load(getenv func(string) string) (Config, error) {
 	}
 
 	c := Config{
-		PUID:            intVar("PUID", 99),
-		PGID:            intVar("PGID", 100),
-		Listen:          get("REMORA_LISTEN", ":8053"),
-		Username:        get("REMORA_USERNAME", "admin"),
-		Password:        secret("REMORA_PASSWORD"),
-		DataDir:         get("REMORA_DATA_DIR", "/data"),
-		Retention:       time.Duration(intVar("REMORA_RETENTION_DAYS", 30)) * 24 * time.Hour,
-		DockerHost:      get("DOCKER_HOST", "unix:///var/run/docker.sock"),
-		AdGuardURL:      strings.TrimRight(get("REMORA_ADGUARD_URL", ""), "/"),
-		AdGuardUsername: get("REMORA_ADGUARD_USERNAME", ""),
-		AdGuardPassword: secret("REMORA_ADGUARD_PASSWORD"),
-		AdGuardPoll:     durVar("REMORA_ADGUARD_POLL", 10*time.Second),
-		MatchWindow:     durVar("REMORA_MATCH_WINDOW", 2*time.Second),
+		PUID:       intVar("PUID", 99),
+		PGID:       intVar("PGID", 100),
+		Listen:     get("REMORA_LISTEN", ":8053"),
+		Username:   get("REMORA_USERNAME", "admin"),
+		Password:   secret("REMORA_PASSWORD"),
+		DataDir:    get("REMORA_DATA_DIR", "/data"),
+		DockerHost: get("DOCKER_HOST", "unix:///var/run/docker.sock"),
+		CgroupDir:  get("REMORA_CGROUP_DIR", "/docker-cgroup"),
 	}
 
 	switch auth := strings.ToLower(get("REMORA_AUTH", "login")); auth {
@@ -114,26 +89,10 @@ func load(getenv func(string) string) (Config, error) {
 		errs = append(errs, fmt.Errorf("REMORA_AUTH: want login or none, got %q", auth))
 	}
 
-	if c.Retention == 0 {
-		errs = append(errs, errors.New("REMORA_RETENTION_DAYS must be at least 1"))
-	}
-
-	if c.AdGuardURL != "" {
-		if !strings.HasPrefix(c.AdGuardURL, "http://") && !strings.HasPrefix(c.AdGuardURL, "https://") {
-			errs = append(errs, fmt.Errorf("REMORA_ADGUARD_URL: want http:// or https://, got %q", c.AdGuardURL))
+	for _, key := range []string{"REMORA_ADGUARD_URL", "REMORA_HOST_IPS", "REMORA_MATCH_WINDOW", "REMORA_ADGUARD_POLL", "REMORA_RETENTION_DAYS"} {
+		if getenv(key) != "" {
+			errs = append(errs, fmt.Errorf("%s is a remora v1 setting and v2 no longer reads it; remove it from the compose file", key))
 		}
-		if c.AdGuardUsername == "" || c.AdGuardPassword == "" {
-			errs = append(errs, errors.New("REMORA_ADGUARD_USERNAME and REMORA_ADGUARD_PASSWORD are required when REMORA_ADGUARD_URL is set"))
-		}
-	}
-
-	for _, s := range strings.FieldsFunc(get("REMORA_HOST_IPS", ""), func(r rune) bool { return r == ',' || r == ' ' }) {
-		a, err := netip.ParseAddr(s)
-		if err != nil {
-			errs = append(errs, fmt.Errorf("REMORA_HOST_IPS: %q is not an IP address", s))
-			continue
-		}
-		c.HostIPs = append(c.HostIPs, a)
 	}
 
 	return c, errors.Join(errs...)

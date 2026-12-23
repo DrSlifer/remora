@@ -5,7 +5,6 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
-	"time"
 )
 
 func env(m map[string]string) func(string) string {
@@ -18,8 +17,8 @@ func TestDefaults(t *testing.T) {
 		t.Fatal(err)
 	}
 	if c.PUID != 99 || c.PGID != 100 || c.Listen != ":8053" || !c.AuthEnabled ||
-		c.Username != "admin" || c.Retention != 30*24*time.Hour || c.DataDir != "/data" ||
-		c.DockerHost != "unix:///var/run/docker.sock" || c.MatchWindow != 2*time.Second {
+		c.Username != "admin" || c.DataDir != "/data" ||
+		c.DockerHost != "unix:///var/run/docker.sock" || c.CgroupDir != "/docker-cgroup" {
 		t.Fatalf("unexpected defaults: %+v", c)
 	}
 }
@@ -48,22 +47,9 @@ func TestPasswordFile(t *testing.T) {
 	}
 }
 
-func TestAdGuardNeedsCredentials(t *testing.T) {
-	_, err := load(env(map[string]string{"REMORA_AUTH": "none", "REMORA_ADGUARD_URL": "http://10.0.1.2"}))
-	if err == nil {
-		t.Fatal("want error for missing AdGuard credentials")
-	}
-}
-
-func TestHostIPs(t *testing.T) {
-	c, err := load(env(map[string]string{"REMORA_AUTH": "none", "REMORA_HOST_IPS": "10.0.1.10, 192.168.1.5"}))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(c.HostIPs) != 2 || c.HostIPs[0].String() != "10.0.1.10" {
-		t.Fatalf("host IPs = %v", c.HostIPs)
-	}
-	if _, err := load(env(map[string]string{"REMORA_AUTH": "none", "REMORA_HOST_IPS": "nope"})); err == nil {
-		t.Fatal("want error for bad IP")
+func TestV1SettingsAreRejected(t *testing.T) {
+	_, err := load(env(map[string]string{"REMORA_AUTH": "none", "REMORA_ADGUARD_URL": "http://192.168.1.2"}))
+	if err == nil || !strings.Contains(err.Error(), "v1 setting") {
+		t.Fatalf("want v1 setting error, got %v", err)
 	}
 }

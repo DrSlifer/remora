@@ -1,0 +1,26 @@
+{{define "title"}}Hooks – remora{{end}}
+{{define "content"}}
+<section class="hooks">
+  <h2>Kernel hooks on <code>{{.Status.Folder}}</code></h2>
+  <p class="sub">These run inside the kernel for container processes only. Run counts and times stay at 0 unless the host has <code>kernel.bpf_stats_enabled=1</code>, which you can switch on for a while with <code>sysctl -w kernel.bpf_stats_enabled=1</code> and off again with <code>=0</code>.</p>
+  <table>
+    <thead><tr><th>Hook</th><th class="num">Runs</th><th class="num">Total time</th><th class="num">Per run</th></tr></thead>
+    <tbody>
+    {{range .Status.Hooks}}
+      <tr><td><code>{{.Name}}</code></td><td class="num">{{.RunCount}}</td><td class="num">{{.RunTime}}</td><td class="num">{{perRun .}}</td></tr>
+    {{end}}
+    </tbody>
+  </table>
+
+  <h2>Events since remora started</h2>
+  <table>
+    <thead><tr><th>Kind</th><th class="num">Count</th></tr></thead>
+    <tbody>
+    {{range .Status.Events}}<tr><td>{{.Kind}}</td><td class="num">{{.Count}}</td></tr>{{end}}
+      <tr><td>Lost because remora fell behind</td><td class="num">{{.Status.RingbufFull}}</td></tr>
+      <tr><td>From a cgroup remora couldn't match to a container</td><td class="num">{{.Status.Unattributed}}</td></tr>
+      <tr><td>Batches that failed to save</td><td class="num">{{.Status.WriteErrors}}</td></tr>
+    </tbody>
+  </table>
+</section>
+{{end}}

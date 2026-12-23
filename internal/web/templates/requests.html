@@ -1,0 +1,24 @@
+{{define "title"}}HTTP requests – remora{{end}}
+{{define "content"}}
+{{template "filters" .}}
+<p class="sub note">Plain HTTP only. HTTPS paths are encrypted before they leave the app, so HTTPS shows up under Connections by hostname. Query values are replaced with <code>***</code> before saving.</p>
+{{if .Requests}}
+<table class="log">
+  <thead>
+    <tr><th class="t">Last seen</th><th>Container</th><th>Request</th><th class="ty">To</th><th class="num">Count</th></tr>
+  </thead>
+  <tbody>
+  {{range .Requests}}
+    <tr style="--h: {{hue .Container}}">
+      <td class="t" title="First seen {{clock .First}}">{{clock .Last}}</td>
+      <td class="who"><a href="/requests?container={{.Container}}&amp;range={{$.Filter.Range}}">{{.Container}}</a></td>
+      <td class="dom"><span class="name"><span class="method">{{.Method}}</span> {{if .Host}}{{.Host}}{{end}}{{.Path}}</span></td>
+      <td class="ty">{{hostport .DstIP .DstPort}}</td>
+      <td class="num">{{.Count}}</td>
+    </tr>
+  {{end}}
+  </tbody>
+</table>
+{{if .OlderURL}}<p class="more"><a href="{{.OlderURL}}">Show older requests</a></p>{{end}}
+{{else}}{{template "empty" .}}{{end}}
+{{end}}

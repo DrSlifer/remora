@@ -1,5 +1,5 @@
 // Package privdrop switches remora from root to PUID/PGID after it has
-// opened the capture socket.
+// attached its hooks.
 package privdrop
 
 import (
@@ -54,7 +54,7 @@ func PrepareDir(dir string, uid, gid int) error {
 // and effective capability sets, so afterwards the process holds none.
 func Drop(uid, gid int, extraGIDs []int) error {
 	if os.Getuid() != 0 {
-		return errors.New("remora must start as root so it can open the capture socket and then drop to PUID/PGID; remove any `user:` setting from its compose service")
+		return errors.New("remora must start as root so it can attach its hooks and then drop to PUID/PGID; remove any `user:` setting from its compose service")
 	}
 	if uid == 0 || gid == 0 {
 		return errors.New("PUID and PGID must not be 0: remora refuses to keep running as root")

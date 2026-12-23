@@ -155,3 +155,21 @@ h2 { font-size: 1rem; font-weight: 600; margin: 8px 0 8px; }
   .log .dom { grid-column: 1 / -1; padding-left: 16px; }
   .log .res { grid-column: 1 / -1; padding-left: 16px; }
 }
+
+/* v2 */
+.dom .name.ip { font-variant-numeric: tabular-nums; }
+.tag.scope-external { color: var(--ink); background: var(--surface); border: 1px solid var(--rule); }
+.tag.scope-lan, .tag.scope-host { color: var(--amber); padding-left: 0; }
+.tag.scope-internal, .tag.scope-localhost, .tag.scope-docker-dns { color: var(--muted); font-weight: 500; padding-left: 0; }
+.method { font-weight: 600; color: var(--muted); margin-right: 2px; }
+.note { margin: 12px 0 4px; max-width: 80ch; }
+.hooks { max-width: 720px; }
+.hooks h2 { margin-top: 24px; }
+.hooks table { margin-bottom: 8px; }
+.log .ty { white-space: nowrap; }
+.sub code { white-space: nowrap; }
+@media (max-width: 560px) {
+  .top { flex-wrap: wrap; row-gap: 4px; }
+  .top nav { overflow-x: auto; max-width: 100%; }
+  .log .who a { white-space: normal; word-break: break-all; }
+}

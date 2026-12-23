@@ -1,4 +1,5 @@
-// Package store keeps attributed DNS queries in SQLite.
+// Package store keeps remora's connection log, DNS lookups and HTTP
+// requests in SQLite.
 package store
 
 import (
@@ -13,46 +14,71 @@ import (
 	_ "modernc.org/sqlite"
 )
 
-// Source says where a record came from.
+// Scope says where a connection went.
 const (
-	SourceCapture = "capture" // seen on a Docker bridge
-	SourceAdGuard = "adguard" // only seen in AdGuard's log
+	ScopeExternal  = "external"   // a public address
+	ScopeLAN       = "lan"        // a private address that isn't a container
+	ScopeInternal  = "internal"   // another container
+	ScopeHost      = "host"       // the Docker host (bridge gateway, or loopback from a host-network container)
+	ScopeLocalhost = "localhost"  // the container's own network namespace
+	ScopeDockerDNS = "docker-dns" // Docker's resolver at 127.0.0.11
 )
 
-// HostLabel is the label for AdGuard entries from this host that no captured
-// query explains: the Unraid OS itself or host-network containers.
-const HostLabel = "unraid-host"
+// Name sources, best first.
+const (
+	NameTLS       = "tls"       // TLS ClientHello server name
+	NameHTTP      = "http"      // HTTP Host header
+	NameDNS       = "dns"       // the container's earlier DNS answer
+	NameContainer = "container" // the destination is a container
+)
 
-// Record is one DNS query.
-type Record struct {
-	ID          int64
-	Time        time.Time
-	Source      string
-	Label       string
-	Container   string
+// Source identifies the container an entry belongs to.
+type Source struct {
+	Container   string // remora.name label, or the container name
 	ContainerID string
-	Network     string
-	ClientIP    string
-	Server      string
-	Proto       string
-	Name        string
-	Type        string
-	Answered    bool
-	RCode       string
-	Answers     []string
-	Latency     time.Duration
-	Blocked     bool
-	AdGuard     AdGuardInfo
+	Project     string // com.docker.compose.project
 }
 
-// AdGuardInfo is what AdGuard's query log said about a query.
-type AdGuardInfo struct {
-	Matched  bool
-	Reason   string
-	Rule     string
-	List     string
-	Cached   bool
-	Upstream string
+// Conn is a group of identical connections seen within a few seconds.
+type Conn struct {
+	ID int64
+	Source
+	First, Last time.Time
+	Proto       string // tcp or udp
+	DstIP       string
+	DstPort     int
+	Name        string
+	NameSource  string
+	Scope       string
+	Peer        string // destination container, for ScopeInternal
+	Count       int
+}
+
+// Lookup is one DNS query and its reply.
+type Lookup struct {
+	ID int64
+	Source
+	Time     time.Time
+	Server   string // ip:port the app asked
+	Name     string
+	Type     string
+	Answered bool
+	RCode    string
+	Answers  []string
+	Latency  time.Duration
+}
+
+// Request is a group of identical plain-HTTP requests.
+type Request struct {
+	ID int64
+	Source
+	First, Last time.Time
+	Method      string
+	Host        string
+	Path        string // query values already masked
+	DstIP       string
+	DstPort     int
+	Count       int
 }
 
 // Store is the SQLite database.
@@ -62,44 +88,70 @@ type Store struct {
 }
 
 const schema = `
-CREATE TABLE IF NOT EXISTS queries (
+CREATE TABLE IF NOT EXISTS connections (
+	id           INTEGER PRIMARY KEY,
+	ts_first     INTEGER NOT NULL,
+	ts_last      INTEGER NOT NULL,
+	container    TEXT NOT NULL,
+	container_id TEXT NOT NULL DEFAULT '',
+	project      TEXT NOT NULL DEFAULT '',
+	proto        TEXT NOT NULL,
+	dst_ip       TEXT NOT NULL,
+	dst_port     INTEGER NOT NULL,
+	name         TEXT NOT NULL DEFAULT '',
+	name_source  TEXT NOT NULL DEFAULT '',
+	scope        TEXT NOT NULL,
+	peer         TEXT NOT NULL DEFAULT '',
+	count        INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS connections_ts ON connections(ts_last);
+CREATE INDEX IF NOT EXISTS connections_container_ts ON connections(container, ts_last);
+CREATE TABLE IF NOT EXISTS dns (
 	id           INTEGER PRIMARY KEY,
 	ts           INTEGER NOT NULL,
-	source       TEXT NOT NULL,
-	label        TEXT NOT NULL,
-	container    TEXT NOT NULL DEFAULT '',
+	container    TEXT NOT NULL,
 	container_id TEXT NOT NULL DEFAULT '',
-	network      TEXT NOT NULL DEFAULT '',
-	client_ip    TEXT NOT NULL DEFAULT '',
+	project      TEXT NOT NULL DEFAULT '',
 	server       TEXT NOT NULL DEFAULT '',
-	proto        TEXT NOT NULL DEFAULT '',
 	qname        TEXT NOT NULL,
 	qtype        TEXT NOT NULL,
 	answered     INTEGER NOT NULL DEFAULT 0,
 	rcode        TEXT NOT NULL DEFAULT '',
 	answers      TEXT NOT NULL DEFAULT '',
-	latency_us   INTEGER NOT NULL DEFAULT 0,
-	blocked      INTEGER NOT NULL DEFAULT 0,
-	ag_matched   INTEGER NOT NULL DEFAULT 0,
-	ag_reason    TEXT NOT NULL DEFAULT '',
-	ag_rule      TEXT NOT NULL DEFAULT '',
-	ag_list      TEXT NOT NULL DEFAULT '',
-	ag_cached    INTEGER NOT NULL DEFAULT 0,
-	ag_upstream  TEXT NOT NULL DEFAULT ''
+	latency_us   INTEGER NOT NULL DEFAULT 0
 );
-CREATE INDEX IF NOT EXISTS queries_ts ON queries(ts);
-CREATE INDEX IF NOT EXISTS queries_label_ts ON queries(label, ts);
-CREATE INDEX IF NOT EXISTS queries_qname ON queries(qname);
+CREATE INDEX IF NOT EXISTS dns_ts ON dns(ts);
+CREATE INDEX IF NOT EXISTS dns_container_ts ON dns(container, ts);
+CREATE TABLE IF NOT EXISTS requests (
+	id           INTEGER PRIMARY KEY,
+	ts_first     INTEGER NOT NULL,
+	ts_last      INTEGER NOT NULL,
+	container    TEXT NOT NULL,
+	container_id TEXT NOT NULL DEFAULT '',
+	project      TEXT NOT NULL DEFAULT '',
+	method       TEXT NOT NULL,
+	host         TEXT NOT NULL DEFAULT '',
+	path         TEXT NOT NULL,
+	dst_ip       TEXT NOT NULL,
+	dst_port     INTEGER NOT NULL,
+	count        INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS requests_ts ON requests(ts_last);
+CREATE INDEX IF NOT EXISTS requests_container_ts ON requests(container, ts_last);
 CREATE TABLE IF NOT EXISTS meta (
 	key   TEXT PRIMARY KEY,
 	value TEXT NOT NULL
 );
 `
 
-// Open opens (creating if needed) remora.db in dir.
+// FileName is the database file in the data folder. v1 used remora.db,
+// which v2 leaves alone.
+const FileName = "remora2.db"
+
+// Open opens (creating if needed) the database in dir.
 func Open(dir string) (*Store, error) {
-	path := filepath.Join(dir, "remora.db")
-	dsn := "file:" + path + "?_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)&_pragma=synchronous(NORMAL)&_pragma=foreign_keys(ON)&_pragma=temp_store(MEMORY)"
+	path := filepath.Join(dir, FileName)
+	dsn := "file:" + path + "?_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)&_pragma=synchronous(NORMAL)&_pragma=temp_store(MEMORY)"
 	w, err := sql.Open("sqlite", dsn)
 	if err != nil {
 		return nil, err
@@ -123,6 +175,9 @@ func (s *Store) Close() error {
 	return errors.Join(s.r.Close(), s.w.Close())
 }
 
+func ms(t time.Time) int64     { return t.UnixMilli() }
+func fromMS(v int64) time.Time { return time.UnixMilli(v) }
+
 func b2i(b bool) int {
 	if b {
 		return 1
@@ -130,270 +185,265 @@ func b2i(b bool) int {
 	return 0
 }
 
-// Insert stores a record and returns its ID.
-func (s *Store) Insert(ctx context.Context, r Record) (int64, error) {
-	res, err := s.w.ExecContext(ctx, `INSERT INTO queries
-		(ts, source, label, container, container_id, network, client_ip, server, proto, qname, qtype,
-		 answered, rcode, answers, latency_us, blocked,
-		 ag_matched, ag_reason, ag_rule, ag_list, ag_cached, ag_upstream)
-		VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
-		r.Time.UnixNano(), r.Source, r.Label, r.Container, r.ContainerID, r.Network, r.ClientIP, r.Server, r.Proto,
-		r.Name, r.Type, b2i(r.Answered), r.RCode, strings.Join(r.Answers, ","), r.Latency.Microseconds(), b2i(r.Blocked),
-		b2i(r.AdGuard.Matched), r.AdGuard.Reason, r.AdGuard.Rule, r.AdGuard.List, b2i(r.AdGuard.Cached), r.AdGuard.Upstream)
+// Batch is everything the collector flushes at once.
+type Batch struct {
+	Conns    []Conn
+	Lookups  []Lookup
+	Requests []Request
+}
+
+// Write stores a batch in one transaction.
+func (s *Store) Write(ctx context.Context, b Batch) error {
+	if len(b.Conns)+len(b.Lookups)+len(b.Requests) == 0 {
+		return nil
+	}
+	tx, err := s.w.BeginTx(ctx, nil)
 	if err != nil {
-		return 0, err
+		return err
 	}
-	return res.LastInsertId()
-}
-
-// SetAdGuard records AdGuard's verdict for a captured query.
-func (s *Store) SetAdGuard(ctx context.Context, id int64, ag AdGuardInfo, blocked bool) error {
-	_, err := s.w.ExecContext(ctx, `UPDATE queries SET ag_matched=1, ag_reason=?, ag_rule=?, ag_list=?,
-		ag_cached=?, ag_upstream=?, blocked=? WHERE id=?`,
-		ag.Reason, ag.Rule, ag.List, b2i(ag.Cached), ag.Upstream, b2i(blocked), id)
-	return err
-}
-
-// Prune deletes records older than before and returns how many it removed.
-func (s *Store) Prune(ctx context.Context, before time.Time) (int64, error) {
-	res, err := s.w.ExecContext(ctx, `DELETE FROM queries WHERE ts < ?`, before.UnixNano())
-	if err != nil {
-		return 0, err
+	defer tx.Rollback()
+	for _, c := range b.Conns {
+		if _, err := tx.ExecContext(ctx, `INSERT INTO connections
+			(ts_first, ts_last, container, container_id, project, proto, dst_ip, dst_port, name, name_source, scope, peer, count)
+			VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+			ms(c.First), ms(c.Last), c.Container, c.ContainerID, c.Project, c.Proto, c.DstIP, c.DstPort,
+			c.Name, c.NameSource, c.Scope, c.Peer, c.Count); err != nil {
+			return err
+		}
 	}
-	return res.RowsAffected()
-}
-
-// GetMeta returns a stored value, or "" if unset.
-func (s *Store) GetMeta(ctx context.Context, key string) (string, error) {
-	var v string
-	err := s.w.QueryRowContext(ctx, `SELECT value FROM meta WHERE key=?`, key).Scan(&v)
-	if errors.Is(err, sql.ErrNoRows) {
-		return "", nil
+	for _, l := range b.Lookups {
+		if _, err := tx.ExecContext(ctx, `INSERT INTO dns
+			(ts, container, container_id, project, server, qname, qtype, answered, rcode, answers, latency_us)
+			VALUES (?,?,?,?,?,?,?,?,?,?,?)`,
+			ms(l.Time), l.Container, l.ContainerID, l.Project, l.Server, l.Name, l.Type, b2i(l.Answered), l.RCode,
+			strings.Join(l.Answers, " "), l.Latency.Microseconds()); err != nil {
+			return err
+		}
 	}
-	return v, err
-}
-
-// SetMeta stores a value.
-func (s *Store) SetMeta(ctx context.Context, key, value string) error {
-	_, err := s.w.ExecContext(ctx, `INSERT INTO meta(key, value) VALUES(?, ?)
-		ON CONFLICT(key) DO UPDATE SET value=excluded.value`, key, value)
-	return err
-}
-
-// Result filters. Blocked wins over everything else, so a query AdGuard
-// blocked with NXDOMAIN counts as blocked, not errored.
-const (
-	StatusAllowed  = "allowed" // answered NOERROR, not blocked
-	StatusBlocked  = "blocked"
-	StatusErrored  = "errored" // any error code or no answer
-	StatusNXDomain = "nxdomain"
-	StatusServFail = "servfail"
-	StatusRefused  = "refused"
-	StatusNoAnswer = "noanswer"
-)
-
-// AdGuard match filters.
-const (
-	AdGuardMatched = "matched" // captured and found in AdGuard's log
-	AdGuardWaiting = "waiting" // captured, AdGuard's log not matched yet
-	AdGuardMissing = "missing" // captured, never found in AdGuard's log
-	AdGuardOnly    = "only"    // only seen in AdGuard's log
-)
-
-// statusSQL maps each result filter to its WHERE clause.
-var statusSQL = map[string]string{
-	StatusAllowed:  "blocked = 0 AND answered = 1 AND rcode = 'NOERROR'",
-	StatusBlocked:  "blocked = 1",
-	StatusErrored:  "blocked = 0 AND (answered = 0 OR rcode <> 'NOERROR')",
-	StatusNXDomain: "blocked = 0 AND answered = 1 AND rcode = 'NXDOMAIN'",
-	StatusServFail: "blocked = 0 AND answered = 1 AND rcode = 'SERVFAIL'",
-	StatusRefused:  "blocked = 0 AND answered = 1 AND rcode = 'REFUSED'",
-	StatusNoAnswer: "blocked = 0 AND answered = 0",
-}
-
-// ValidStatus reports whether s is a known result filter.
-func ValidStatus(s string) bool { _, ok := statusSQL[s]; return ok }
-
-// ValidAdGuard reports whether s is a known AdGuard match filter.
-func ValidAdGuard(s string) bool {
-	switch s {
-	case AdGuardMatched, AdGuardWaiting, AdGuardMissing, AdGuardOnly:
-		return true
+	for _, r := range b.Requests {
+		if _, err := tx.ExecContext(ctx, `INSERT INTO requests
+			(ts_first, ts_last, container, container_id, project, method, host, path, dst_ip, dst_port, count)
+			VALUES (?,?,?,?,?,?,?,?,?,?,?)`,
+			ms(r.First), ms(r.Last), r.Container, r.ContainerID, r.Project, r.Method, r.Host, r.Path, r.DstIP, r.DstPort, r.Count); err != nil {
+			return err
+		}
 	}
-	return false
+	return tx.Commit()
 }
 
-// Filter selects records.
+// Filter selects log entries. Zero fields match everything.
 type Filter struct {
-	Label  string // exact label; "" for all
-	Domain string // substring of the name; "" for all
-	Status string // "" or one of the Status* values
-	// AdGuard is "" or one of the AdGuard* values.
-	AdGuard string
-	// WaitingSince is when a captured query that AdGuard hasn't matched yet
-	// stops counting as "waiting" and starts counting as "not in AdGuard".
-	// Captures newer than this are still waiting.
-	WaitingSince time.Time
-	Since        time.Time
-	Before       int64 // only records with ID below this; 0 for none
-	Limit        int
+	Container string
+	Text      string   // substring of the name, host, path or IP
+	Scopes    []string // connections only
+	Since     time.Time
+	Before    int64 // entries with a smaller ID, for paging
+	Limit     int
 }
 
-// Search returns records newest first.
-func (s *Store) Search(ctx context.Context, f Filter) ([]Record, error) {
-	var where []string
-	var args []any
-	if f.Label != "" {
-		where = append(where, "label = ?")
-		args = append(args, f.Label)
+func (f Filter) limit() int {
+	if f.Limit <= 0 || f.Limit > 1000 {
+		return 200
 	}
-	if f.Domain != "" {
-		where = append(where, "qname LIKE ? ESCAPE '\\'")
-		args = append(args, "%"+likeEscape(strings.ToLower(f.Domain))+"%")
+	return f.Limit
+}
+
+type where struct {
+	parts []string
+	args  []any
+}
+
+func (w *where) add(cond string, args ...any) {
+	w.parts = append(w.parts, cond)
+	w.args = append(w.args, args...)
+}
+
+func (w *where) sql() string {
+	if len(w.parts) == 0 {
+		return ""
 	}
-	if c, ok := statusSQL[f.Status]; ok {
-		where = append(where, c)
+	return " WHERE " + strings.Join(w.parts, " AND ")
+}
+
+func like(s string) string {
+	r := strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`)
+	return "%" + r.Replace(strings.ToLower(s)) + "%"
+}
+
+// Conns returns connection log entries, newest first.
+func (s *Store) Conns(ctx context.Context, f Filter) ([]Conn, error) {
+	var w where
+	if f.Container != "" {
+		w.add("container = ?", f.Container)
 	}
-	switch f.AdGuard {
-	case AdGuardMatched:
-		where = append(where, "source = 'capture' AND ag_matched = 1")
-	case AdGuardWaiting:
-		where = append(where, "source = 'capture' AND ag_matched = 0 AND ts >= ?")
-		args = append(args, f.WaitingSince.UnixNano())
-	case AdGuardMissing:
-		where = append(where, "source = 'capture' AND ag_matched = 0 AND ts < ?")
-		args = append(args, f.WaitingSince.UnixNano())
-	case AdGuardOnly:
-		where = append(where, "source = 'adguard'")
+	if f.Text != "" {
+		p := like(f.Text)
+		w.add(`(name LIKE ? ESCAPE '\' OR dst_ip LIKE ? ESCAPE '\' OR peer LIKE ? ESCAPE '\')`, p, p, p)
+	}
+	if len(f.Scopes) > 0 {
+		w.add("scope IN (?"+strings.Repeat(",?", len(f.Scopes)-1)+")", toAny(f.Scopes)...)
 	}
 	if !f.Since.IsZero() {
-		where = append(where, "ts >= ?")
-		args = append(args, f.Since.UnixNano())
+		w.add("ts_last >= ?", ms(f.Since))
 	}
 	if f.Before > 0 {
-		where = append(where, "id < ?")
-		args = append(args, f.Before)
+		w.add("id < ?", f.Before)
 	}
-	if f.Limit <= 0 || f.Limit > 1000 {
-		f.Limit = 100
-	}
-	q := `SELECT id, ts, source, label, container, container_id, network, client_ip, server, proto, qname, qtype,
-		answered, rcode, answers, latency_us, blocked, ag_matched, ag_reason, ag_rule, ag_list, ag_cached, ag_upstream
-		FROM queries`
-	if len(where) > 0 {
-		q += " WHERE " + strings.Join(where, " AND ")
-	}
-	q += " ORDER BY id DESC LIMIT ?"
-	args = append(args, f.Limit)
-
-	rows, err := s.r.QueryContext(ctx, q, args...)
+	rows, err := s.r.QueryContext(ctx, `SELECT id, ts_first, ts_last, container, container_id, project, proto,
+		dst_ip, dst_port, name, name_source, scope, peer, count FROM connections`+w.sql()+
+		` ORDER BY id DESC LIMIT ?`, append(w.args, f.limit())...)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	var out []Record
+	var out []Conn
 	for rows.Next() {
-		var r Record
-		var ts, latency int64
-		var answered, blocked, matched, cached int
-		var answers string
-		if err := rows.Scan(&r.ID, &ts, &r.Source, &r.Label, &r.Container, &r.ContainerID, &r.Network, &r.ClientIP,
-			&r.Server, &r.Proto, &r.Name, &r.Type, &answered, &r.RCode, &answers, &latency, &blocked,
-			&matched, &r.AdGuard.Reason, &r.AdGuard.Rule, &r.AdGuard.List, &cached, &r.AdGuard.Upstream); err != nil {
+		var c Conn
+		var first, last int64
+		if err := rows.Scan(&c.ID, &first, &last, &c.Container, &c.ContainerID, &c.Project, &c.Proto,
+			&c.DstIP, &c.DstPort, &c.Name, &c.NameSource, &c.Scope, &c.Peer, &c.Count); err != nil {
 			return nil, err
 		}
-		r.Time = time.Unix(0, ts)
-		r.Latency = time.Duration(latency) * time.Microsecond
-		r.Answered, r.Blocked, r.AdGuard.Matched, r.AdGuard.Cached = answered == 1, blocked == 1, matched == 1, cached == 1
-		if answers != "" {
-			r.Answers = strings.Split(answers, ",")
-		}
-		out = append(out, r)
+		c.First, c.Last = fromMS(first), fromMS(last)
+		out = append(out, c)
 	}
 	return out, rows.Err()
 }
 
-func likeEscape(s string) string {
-	return strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`).Replace(s)
-}
-
-// LabelStats summarises one label's queries.
-type LabelStats struct {
-	Label     string
-	Total     int
-	Blocked   int
-	Domains   int
-	LastQuery time.Time
-}
-
-// Labels returns per-label counts since a time, busiest first.
-func (s *Store) Labels(ctx context.Context, since time.Time) ([]LabelStats, error) {
-	rows, err := s.r.QueryContext(ctx, `SELECT label, COUNT(*), SUM(blocked), COUNT(DISTINCT qname), MAX(ts)
-		FROM queries WHERE ts >= ? GROUP BY label ORDER BY COUNT(*) DESC`, since.UnixNano())
+// Lookups returns DNS lookups, newest first.
+func (s *Store) Lookups(ctx context.Context, f Filter) ([]Lookup, error) {
+	var w where
+	if f.Container != "" {
+		w.add("container = ?", f.Container)
+	}
+	if f.Text != "" {
+		p := like(f.Text)
+		w.add(`(qname LIKE ? ESCAPE '\' OR answers LIKE ? ESCAPE '\')`, p, p)
+	}
+	if !f.Since.IsZero() {
+		w.add("ts >= ?", ms(f.Since))
+	}
+	if f.Before > 0 {
+		w.add("id < ?", f.Before)
+	}
+	rows, err := s.r.QueryContext(ctx, `SELECT id, ts, container, container_id, project, server, qname, qtype,
+		answered, rcode, answers, latency_us FROM dns`+w.sql()+` ORDER BY id DESC LIMIT ?`, append(w.args, f.limit())...)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	var out []LabelStats
+	var out []Lookup
 	for rows.Next() {
-		var l LabelStats
-		var last int64
-		if err := rows.Scan(&l.Label, &l.Total, &l.Blocked, &l.Domains, &last); err != nil {
+		var l Lookup
+		var ts, lat int64
+		var answered int
+		var answers string
+		if err := rows.Scan(&l.ID, &ts, &l.Container, &l.ContainerID, &l.Project, &l.Server, &l.Name, &l.Type,
+			&answered, &l.RCode, &answers, &lat); err != nil {
 			return nil, err
 		}
-		l.LastQuery = time.Unix(0, last)
+		l.Time, l.Answered, l.Latency = fromMS(ts), answered == 1, time.Duration(lat)*time.Microsecond
+		if answers != "" {
+			l.Answers = strings.Split(answers, " ")
+		}
 		out = append(out, l)
 	}
 	return out, rows.Err()
 }
 
-// DomainCount is a domain and how often it was queried.
-type DomainCount struct {
-	Name    string
-	Count   int
-	Blocked int
-}
-
-// TopDomains returns the most-queried names for a label ("" for all).
-func (s *Store) TopDomains(ctx context.Context, label string, since time.Time, limit int) ([]DomainCount, error) {
-	q := `SELECT qname, COUNT(*), SUM(blocked) FROM queries WHERE ts >= ?`
-	args := []any{since.UnixNano()}
-	if label != "" {
-		q += ` AND label = ?`
-		args = append(args, label)
+// Requests returns plain-HTTP requests, newest first.
+func (s *Store) Requests(ctx context.Context, f Filter) ([]Request, error) {
+	var w where
+	if f.Container != "" {
+		w.add("container = ?", f.Container)
 	}
-	q += ` GROUP BY qname ORDER BY COUNT(*) DESC LIMIT ?`
-	args = append(args, limit)
-	rows, err := s.r.QueryContext(ctx, q, args...)
+	if f.Text != "" {
+		p := like(f.Text)
+		w.add(`(host LIKE ? ESCAPE '\' OR path LIKE ? ESCAPE '\' OR dst_ip LIKE ? ESCAPE '\')`, p, p, p)
+	}
+	if !f.Since.IsZero() {
+		w.add("ts_last >= ?", ms(f.Since))
+	}
+	if f.Before > 0 {
+		w.add("id < ?", f.Before)
+	}
+	rows, err := s.r.QueryContext(ctx, `SELECT id, ts_first, ts_last, container, container_id, project, method,
+		host, path, dst_ip, dst_port, count FROM requests`+w.sql()+` ORDER BY id DESC LIMIT ?`, append(w.args, f.limit())...)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	var out []DomainCount
+	var out []Request
 	for rows.Next() {
-		var d DomainCount
-		if err := rows.Scan(&d.Name, &d.Count, &d.Blocked); err != nil {
+		var r Request
+		var first, last int64
+		if err := rows.Scan(&r.ID, &first, &last, &r.Container, &r.ContainerID, &r.Project, &r.Method,
+			&r.Host, &r.Path, &r.DstIP, &r.DstPort, &r.Count); err != nil {
 			return nil, err
 		}
-		out = append(out, d)
+		r.First, r.Last = fromMS(first), fromMS(last)
+		out = append(out, r)
 	}
 	return out, rows.Err()
 }
 
-// AllLabels returns every label in the database, sorted, for filter menus.
-func (s *Store) AllLabels(ctx context.Context) ([]string, error) {
-	rows, err := s.r.QueryContext(ctx, `SELECT DISTINCT label FROM queries ORDER BY label`)
+// Containers returns every container name in the log, sorted.
+func (s *Store) Containers(ctx context.Context) ([]string, error) {
+	rows, err := s.r.QueryContext(ctx, `SELECT container FROM connections
+		UNION SELECT container FROM dns UNION SELECT container FROM requests ORDER BY 1`)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
 	var out []string
 	for rows.Next() {
-		var l string
-		if err := rows.Scan(&l); err != nil {
+		var c string
+		if err := rows.Scan(&c); err != nil {
 			return nil, err
 		}
-		out = append(out, l)
+		out = append(out, c)
 	}
 	return out, rows.Err()
+}
+
+// Prune deletes entries older than before and returns how many went.
+func (s *Store) Prune(ctx context.Context, before time.Time) (int64, error) {
+	var total int64
+	for _, q := range []string{
+		"DELETE FROM connections WHERE ts_last < ?",
+		"DELETE FROM dns WHERE ts < ?",
+		"DELETE FROM requests WHERE ts_last < ?",
+	} {
+		res, err := s.w.ExecContext(ctx, q, ms(before))
+		if err != nil {
+			return total, err
+		}
+		n, _ := res.RowsAffected()
+		total += n
+	}
+	return total, nil
+}
+
+// GetMeta returns a stored setting, or "".
+func (s *Store) GetMeta(ctx context.Context, key string) (string, error) {
+	var v string
+	err := s.r.QueryRowContext(ctx, "SELECT value FROM meta WHERE key = ?", key).Scan(&v)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", nil
+	}
+	return v, err
+}
+
+// SetMeta stores a setting.
+func (s *Store) SetMeta(ctx context.Context, key, value string) error {
+	_, err := s.w.ExecContext(ctx, "INSERT INTO meta(key, value) VALUES(?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value", key, value)
+	return err
+}
+
+func toAny(ss []string) []any {
+	out := make([]any, len(ss))
+	for i, s := range ss {
+		out[i] = s
+	}
+	return out
 }

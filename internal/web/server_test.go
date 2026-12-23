@@ -7,36 +7,47 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"slices"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/DrSlifer/remora/internal/probe"
 	"github.com/DrSlifer/remora/internal/store"
 )
 
-type fakeStore struct{ recs []store.Record }
+type fakeStore struct{ last store.Filter }
 
-func (f fakeStore) Search(context.Context, store.Filter) ([]store.Record, error) { return f.recs, nil }
-func (f fakeStore) Labels(context.Context, time.Time) ([]store.LabelStats, error) {
-	return []store.LabelStats{{Label: "sonarr", Total: 10, Blocked: 2, Domains: 4, LastQuery: time.Now()}}, nil
-}
-func (f fakeStore) TopDomains(context.Context, string, time.Time, int) ([]store.DomainCount, error) {
-	return []store.DomainCount{{Name: "api.thetvdb.com", Count: 8}, {Name: "ads.example", Count: 2, Blocked: 2}}, nil
-}
-func (f fakeStore) AllLabels(context.Context) ([]string, error) {
-	return []string{"sonarr", "unraid-host"}, nil
+func (f *fakeStore) Conns(_ context.Context, fl store.Filter) ([]store.Conn, error) {
+	f.last = fl
+	now := time.Now()
+	return []store.Conn{
+		{ID: 2, Source: store.Source{Container: "sonarr", Project: "arr"}, First: now, Last: now, Proto: "tcp",
+			DstIP: "1.1.1.1", DstPort: 443, Name: "cloudflare-dns.com", NameSource: store.NameTLS, Scope: store.ScopeExternal, Count: 3},
+		{ID: 1, Source: store.Source{Container: "<script>x</script>"}, First: now, Last: now, Proto: "udp",
+			DstIP: "203.0.113.9", DstPort: 6881, Scope: store.ScopeExternal, Count: 40},
+	}, nil
 }
 
-func newTestServer(auth *Auth) *Server {
-	st := fakeStore{recs: []store.Record{
-		{ID: 2, Time: time.Now(), Source: store.SourceCapture, Label: "sonarr", Name: "ads.example", Type: "A",
-			Answered: true, RCode: "NOERROR", Answers: []string{"0.0.0.0"}, Blocked: true,
-			AdGuard: store.AdGuardInfo{Matched: true, Reason: "FilteredBlackList", Rule: "||ads.example^", List: "AdGuard DNS filter"}},
-		{ID: 1, Time: time.Now(), Source: store.SourceAdGuard, Label: "unraid-host", Name: "<script>x</script>.example", Type: "AAAA",
-			Answered: true, RCode: "NOERROR"},
-	}}
-	return New(st, auth, func() Status { return Status{Bridges: 66, AdGuardEnabled: true, LastPoll: time.Now()} },
-		slog.New(slog.NewTextHandler(io.Discard, nil)))
+func (f *fakeStore) Lookups(context.Context, store.Filter) ([]store.Lookup, error) {
+	return []store.Lookup{{ID: 1, Source: store.Source{Container: "sonarr"}, Time: time.Now(), Server: "127.0.0.11:53",
+		Name: "api.thetvdb.com", Type: "A", Answered: true, RCode: "NOERROR", Answers: []string{"1.2.3.4"}, Latency: 3 * time.Millisecond}}, nil
+}
+
+func (f *fakeStore) Requests(context.Context, store.Filter) ([]store.Request, error) {
+	return []store.Request{{ID: 1, Source: store.Source{Container: "sonarr"}, First: time.Now(), Last: time.Now(),
+		Method: "GET", Host: "prowlarr:9696", Path: "/api/v1/search?apikey=***", DstIP: "172.18.0.9", DstPort: 9696, Count: 2}}, nil
+}
+
+func (f *fakeStore) Containers(context.Context) ([]string, error) { return []string{"sonarr"}, nil }
+
+func newTestServer(auth *Auth) (*Server, *fakeStore) {
+	st := &fakeStore{}
+	status := func() Status {
+		return Status{Folder: "/docker-cgroup", Running: 12, Watched: 12,
+			Hooks: []probe.HookStat{{Name: "egress", RunCount: 1000, RunTime: 250 * time.Microsecond}}}
+	}
+	return New(st, auth, status, slog.New(slog.NewTextHandler(io.Discard, nil))), st
 }
 
 func get(t *testing.T, h http.Handler, path string, cookies ...*http.Cookie) *httptest.ResponseRecorder {
@@ -50,38 +61,50 @@ func get(t *testing.T, h http.Handler, path string, cookies ...*http.Cookie) *ht
 	return rec
 }
 
-func TestPagesRenderWithoutAuth(t *testing.T) {
-	s := newTestServer(nil)
-	rec := get(t, s, "/?status=blocked&range=7d")
+func TestPages(t *testing.T) {
+	s, st := newTestServer(nil)
+	rec := get(t, s, "/")
 	body := rec.Body.String()
-	if rec.Code != 200 || !strings.Contains(body, "||ads.example^") || !strings.Contains(body, "Watching 66 Docker bridges") {
-		t.Fatalf("queries page: %d\n%s", rec.Code, body)
+	if rec.Code != 200 || !strings.Contains(body, "cloudflare-dns.com") || !strings.Contains(body, "Watching 12 containers through") {
+		t.Fatalf("connections page: %d\n%s", rec.Code, body)
 	}
 	if strings.Contains(body, "<script>x</script>") {
-		t.Fatal("domain name not escaped")
+		t.Fatal("container name not escaped")
 	}
-	rec = get(t, s, "/containers?container=sonarr")
-	if rec.Code != 200 || !strings.Contains(rec.Body.String(), "Top domains for") {
-		t.Fatalf("containers page: %d\n%s", rec.Code, rec.Body.String())
+	if !slices.Equal(st.last.Scopes, []string{store.ScopeExternal, store.ScopeLAN}) {
+		t.Fatalf("default scopes = %v", st.last.Scopes)
 	}
-	rec = get(t, s, "/api/queries")
-	if rec.Code != 200 || !strings.Contains(rec.Body.String(), `"adguard_rule":"||ads.example^"`) {
+	get(t, s, "/?scope=all")
+	if st.last.Scopes != nil {
+		t.Fatalf("all scopes = %v", st.last.Scopes)
+	}
+	get(t, s, "/?scope=bogus")
+	if len(st.last.Scopes) != 2 {
+		t.Fatal("unknown scope should fall back to the default")
+	}
+	if rec := get(t, s, "/dns"); rec.Code != 200 || !strings.Contains(rec.Body.String(), "asked Docker DNS") {
+		t.Fatalf("dns page: %d", rec.Code)
+	}
+	if rec := get(t, s, "/requests"); rec.Code != 200 || !strings.Contains(rec.Body.String(), "apikey=***") {
+		t.Fatalf("requests page: %d", rec.Code)
+	}
+	if rec := get(t, s, "/hooks"); rec.Code != 200 || !strings.Contains(rec.Body.String(), "250 ns") {
+		t.Fatalf("hooks page: %d\n%s", rec.Code, rec.Body.String())
+	}
+	if rec := get(t, s, "/api/connections"); rec.Code != 200 || !strings.Contains(rec.Body.String(), `"name_source":"tls"`) {
 		t.Fatalf("api: %d %s", rec.Code, rec.Body.String())
-	}
-	if rec := get(t, s, "/static/style.css"); rec.Code != 200 {
-		t.Fatalf("static: %d", rec.Code)
 	}
 }
 
 func TestLoginFlow(t *testing.T) {
 	auth := &Auth{Username: "admin", Password: "pw", Secret: []byte("k")}
-	s := newTestServer(auth)
+	s, _ := newTestServer(auth)
 
-	rec := get(t, s, "/containers")
-	if rec.Code != http.StatusSeeOther || !strings.HasPrefix(rec.Header().Get("Location"), "/login?next=%2Fcontainers") {
+	rec := get(t, s, "/dns")
+	if rec.Code != http.StatusSeeOther || !strings.HasPrefix(rec.Header().Get("Location"), "/login?next=%2Fdns") {
 		t.Fatalf("unauthenticated: %d %s", rec.Code, rec.Header().Get("Location"))
 	}
-	if rec := get(t, s, "/api/queries"); rec.Code != http.StatusUnauthorized {
+	if rec := get(t, s, "/api/connections"); rec.Code != http.StatusUnauthorized {
 		t.Fatalf("api unauthenticated: %d", rec.Code)
 	}
 	if rec := get(t, s, "/healthz"); rec.Code != 200 {
@@ -95,7 +118,7 @@ func TestLoginFlow(t *testing.T) {
 		s.ServeHTTP(rec, req)
 		return rec
 	}
-	if rec := post(url.Values{"username": {"admin"}, "password": {"nope"}, "next": {"/containers"}}); rec.Code != http.StatusUnauthorized {
+	if rec := post(url.Values{"username": {"admin"}, "password": {"nope"}, "next": {"/dns"}}); rec.Code != http.StatusUnauthorized {
 		t.Fatalf("bad password: %d", rec.Code)
 	}
 	rec = post(url.Values{"username": {"admin"}, "password": {"pw"}, "next": {"//evil.example/"}})
@@ -106,89 +129,28 @@ func TestLoginFlow(t *testing.T) {
 	if len(cookies) != 1 || !cookies[0].HttpOnly {
 		t.Fatalf("cookies = %+v", cookies)
 	}
-	if rec := get(t, s, "/containers", cookies[0]); rec.Code != 200 {
+	if rec := get(t, s, "/dns", cookies[0]); rec.Code != 200 {
 		t.Fatalf("with session: %d", rec.Code)
 	}
 
 	// A tampered cookie or a changed username is rejected.
 	bad := *cookies[0]
 	bad.Value = strings.Replace(bad.Value, ".", "9.", 1)
-	if rec := get(t, s, "/containers", &bad); rec.Code != http.StatusSeeOther {
+	if rec := get(t, s, "/dns", &bad); rec.Code != http.StatusSeeOther {
 		t.Fatalf("tampered cookie accepted: %d", rec.Code)
 	}
 	auth.Username = "someone-else"
-	if rec := get(t, s, "/containers", cookies[0]); rec.Code != http.StatusSeeOther {
+	if rec := get(t, s, "/dns", cookies[0]); rec.Code != http.StatusSeeOther {
 		t.Fatalf("session survived username change: %d", rec.Code)
 	}
 }
 
 func TestSafeNext(t *testing.T) {
 	for in, want := range map[string]string{
-		"/containers": "/containers", "": "/", "https://x": "/", "//x": "/", `/\x`: "/",
+		"/dns": "/dns", "": "/", "https://x": "/", "//x": "/", `/\x`: "/",
 	} {
 		if got := safeNext(in); got != want {
 			t.Errorf("safeNext(%q) = %q, want %q", in, got, want)
 		}
-	}
-}
-
-func TestAdGuardStatesAndSentTo(t *testing.T) {
-	now := time.Now()
-	st := fakeStore{recs: []store.Record{
-		{ID: 4, Time: now, Source: store.SourceCapture, Label: "syncthing", Name: "fresh.example", Type: "A",
-			Server: "10.0.1.2:53", Answered: true, RCode: "NOERROR"},
-		{ID: 3, Time: now.Add(-5 * time.Minute), Source: store.SourceCapture, Label: "syncthing", Name: "old.example", Type: "A",
-			Server: "1.1.1.1:53", Answered: true, RCode: "NXDOMAIN"},
-		{ID: 2, Time: now.Add(-5 * time.Minute), Source: store.SourceCapture, Label: "sonarr", Name: "ok.example", Type: "A",
-			Server: "10.0.1.2:53", Answered: true, RCode: "NOERROR",
-			AdGuard: store.AdGuardInfo{Matched: true, Reason: "NotFilteredNotFound"}},
-	}}
-	status := Status{AdGuardEnabled: true, LastPoll: now, MatchDeadline: 45 * time.Second, AdGuardIPs: []string{"10.0.1.2"}}
-	s := New(st, nil, func() Status { return status }, slog.New(slog.NewTextHandler(io.Discard, nil)))
-
-	body := get(t, s, "/").Body.String()
-	for _, want := range []string{"waiting for AdGuard", "not in AdGuard", "sent to 1.1.1.1", `title="allowed, no rule matched"`,
-		`<option value="nxdomain"`, `name="adguard"`} {
-		if !strings.Contains(body, want) {
-			t.Errorf("page lacks %q", want)
-		}
-	}
-	if strings.Count(body, "sent to") != 1 || strings.Count(body, "not in AdGuard</span>") != 1 {
-		t.Errorf("wrong number of notes:\n%s", body)
-	}
-
-	api := get(t, s, "/api/queries").Body.String()
-	for _, want := range []string{`"adguard_status":"waiting"`, `"adguard_status":"not_in_adguard"`,
-		`"adguard_status":"matched"`, `"adguard_matched":true`, `"adguard_reason_text":"allowed, no rule matched"`} {
-		if !strings.Contains(api, want) {
-			t.Errorf("api lacks %s:\n%s", want, api)
-		}
-	}
-
-	// Without AdGuard there is no AdGuard filter and no AdGuard notes.
-	status = Status{}
-	body = get(t, s, "/?adguard=missing").Body.String()
-	if strings.Contains(body, "AdGuard</span>") || strings.Contains(body, `name="adguard"`) || strings.Contains(body, "sent to") {
-		t.Errorf("AdGuard UI shown with AdGuard disabled:\n%s", body)
-	}
-}
-
-func TestParseFilter(t *testing.T) {
-	s := newTestServer(nil)
-	st := Status{AdGuardEnabled: true, MatchDeadline: 45 * time.Second}
-	_, f := s.parseFilter(httptest.NewRequest("GET", "/?status=nxdomain&adguard=waiting", nil), st)
-	if f.Status != store.StatusNXDomain || f.AdGuard != store.AdGuardWaiting {
-		t.Fatalf("filter = %+v", f)
-	}
-	if d := time.Since(f.WaitingSince); d < 44*time.Second || d > 46*time.Second {
-		t.Fatalf("WaitingSince %v ago", d)
-	}
-	_, f = s.parseFilter(httptest.NewRequest("GET", "/?status=bogus&adguard=bogus", nil), st)
-	if f.Status != "" || f.AdGuard != "" {
-		t.Fatalf("bogus values kept: %+v", f)
-	}
-	_, f = s.parseFilter(httptest.NewRequest("GET", "/?adguard=missing", nil), Status{})
-	if f.AdGuard != "" {
-		t.Fatal("AdGuard filter applied with AdGuard disabled")
 	}
 }

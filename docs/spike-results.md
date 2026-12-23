@@ -1,5 +1,7 @@
 # Spike results (2026-12-17)
 
+> **History:** these spikes shaped v1 (packet capture plus AdGuard matching). v2 replaced that design with eBPF hooks on Docker's cgroup folder; see `design.md`.
+
 Run on the desktop: Docker 29.10.2, AdGuard Home v1.0.2 in a throwaway
 container. Test clients were Alpine containers on three user-defined bridge
 networks with `--dns 172.17.0.1`, where AdGuard's port 53 was published. So

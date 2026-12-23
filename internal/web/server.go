@@ -12,12 +12,11 @@ import (
 	"net"
 	"net/http"
 	"net/url"
-	"slices"
 	"strconv"
 	"strings"
 	"time"
 
-	"github.com/DrSlifer/remora/internal/adguard"
+	"github.com/DrSlifer/remora/internal/probe"
 	"github.com/DrSlifer/remora/internal/store"
 )
 
@@ -26,25 +25,29 @@ var assets embed.FS
 
 // Store is the part of store.Store the UI reads.
 type Store interface {
-	Search(ctx context.Context, f store.Filter) ([]store.Record, error)
-	Labels(ctx context.Context, since time.Time) ([]store.LabelStats, error)
-	TopDomains(ctx context.Context, label string, since time.Time, limit int) ([]store.DomainCount, error)
-	AllLabels(ctx context.Context) ([]string, error)
+	Conns(ctx context.Context, f store.Filter) ([]store.Conn, error)
+	Lookups(ctx context.Context, f store.Filter) ([]store.Lookup, error)
+	Requests(ctx context.Context, f store.Filter) ([]store.Request, error)
+	Containers(ctx context.Context) ([]string, error)
 }
 
-// Status describes what remora is doing, for the page footer.
+// Status describes what remora is doing, for the footer and the hooks page.
 type Status struct {
-	Bridges        int
-	AdGuardEnabled bool
-	LastPoll       time.Time
-	PollErrors     uint64
-	Dropped        uint64
-	// MatchDeadline is how long a captured query waits for its AdGuard
-	// entry before it counts as not in AdGuard's log.
-	MatchDeadline time.Duration
-	// AdGuardIPs are AdGuard's addresses. Queries sent anywhere else get a
-	// "sent to" note.
-	AdGuardIPs []string
+	Folder       string // where the hooks are attached
+	Running      int    // containers Docker reports running
+	Watched      int    // containers with a folder under Folder
+	RingbufFull  uint64 // events the kernel dropped because remora fell behind
+	Unattributed uint64
+	WriteErrors  uint64
+	LastWrite    time.Time
+	Hooks        []probe.HookStat
+	Events       []EventCount
+}
+
+// EventCount is how many events of one kind arrived since start.
+type EventCount struct {
+	Kind  string
+	Count uint64
 }
 
 // Server is the HTTP handler.
@@ -57,46 +60,61 @@ type Server struct {
 	mux    *http.ServeMux
 }
 
+// option is one entry in a filter dropdown.
+type option struct{ Value, Label string }
+
+// scopeOpts are the connection log's destination choices. The empty value
+// (the default) shows traffic leaving Docker: the internet and the LAN.
+var scopeOpts = []option{
+	{"", "Leaving Docker"},
+	{store.ScopeExternal, "Internet"},
+	{store.ScopeLAN, "LAN"},
+	{store.ScopeInternal, "Other containers"},
+	{store.ScopeHost, "Docker host"},
+	{store.ScopeDockerDNS, "Docker DNS"},
+	{store.ScopeLocalhost, "Inside the container"},
+	{"all", "Everywhere"},
+}
+
+func scopesFor(v string) []string {
+	switch v {
+	case "":
+		return []string{store.ScopeExternal, store.ScopeLAN}
+	case "all":
+		return nil
+	}
+	return []string{v}
+}
+
+func validScope(v string) bool {
+	for _, o := range scopeOpts {
+		if o.Value == v {
+			return true
+		}
+	}
+	return false
+}
+
 // New builds the server. auth may be nil to disable login.
 func New(st Store, auth *Auth, status func() Status, log *slog.Logger) *Server {
 	s := &Server{store: st, auth: auth, status: status, log: log, mux: http.NewServeMux()}
 	s.tmpl = map[string]*template.Template{}
 	funcs := template.FuncMap{
-		"hue":      hue,
-		"clock":    clock,
-		"ms":       ms,
-		"ago":      ago,
-		"pct":      pct,
-		"join":     strings.Join,
-		"answers":  answers,
-		"withq":    withQuery,
-		"agState":  agState,
-		"sentTo":   sentTo,
-		"reason":   adguard.ReasonText,
-		"rangeOpt": func() []string { return []string{"1h", "24h", "7d", "30d"} },
-		"resultOpts": func() []option {
-			return []option{
-				{Value: "", Label: "All results"},
-				{Value: store.StatusAllowed, Label: "Allowed"},
-				{Value: store.StatusBlocked, Label: "Blocked"},
-				{Value: store.StatusErrored, Label: "Errored"},
-				{Value: store.StatusNXDomain, Label: "NXDOMAIN", Group: "Errored, by kind"},
-				{Value: store.StatusServFail, Label: "SERVFAIL"},
-				{Value: store.StatusRefused, Label: "REFUSED"},
-				{Value: store.StatusNoAnswer, Label: "No answer", EndGroup: true},
-			}
-		},
-		"adguardOpts": func() []option {
-			return []option{
-				{Value: "", Label: "All"},
-				{Value: store.AdGuardMatched, Label: "Matched"},
-				{Value: store.AdGuardWaiting, Label: "Waiting for AdGuard"},
-				{Value: store.AdGuardMissing, Label: "Not in AdGuard"},
-				{Value: store.AdGuardOnly, Label: "AdGuard only"},
-			}
-		},
+		"hue":       hue,
+		"clock":     clock,
+		"ms":        ms,
+		"ago":       ago,
+		"answers":   answers,
+		"withq":     withQuery,
+		"hostport":  func(ip string, port int) string { return net.JoinHostPort(ip, strconv.Itoa(port)) },
+		"server":    serverLabel,
+		"how":       howNamed,
+		"scopeText": scopeText,
+		"perRun":    perRun,
+		"rangeOpt":  func() []string { return []string{"1h", "24h", "7d"} },
+		"scopeOpts": func() []option { return scopeOpts },
 	}
-	for _, page := range []string{"queries", "containers", "login"} {
+	for _, page := range []string{"connections", "dns", "requests", "hooks", "login"} {
 		s.tmpl[page] = template.Must(template.New("").Funcs(funcs).ParseFS(assets, "templates/layout.html", "templates/"+page+".html"))
 	}
 	static, _ := fs.Sub(assets, "static")
@@ -105,9 +123,13 @@ func New(st Store, auth *Auth, status func() Status, log *slog.Logger) *Server {
 	s.mux.HandleFunc("GET /login", s.loginPage)
 	s.mux.HandleFunc("POST /login", s.loginSubmit)
 	s.mux.HandleFunc("POST /logout", s.logout)
-	s.mux.Handle("GET /{$}", s.protect(s.queries))
-	s.mux.Handle("GET /containers", s.protect(s.containers))
-	s.mux.Handle("GET /api/queries", s.protect(s.apiQueries))
+	s.mux.Handle("GET /{$}", s.protect(s.connections))
+	s.mux.Handle("GET /dns", s.protect(s.dns))
+	s.mux.Handle("GET /requests", s.protect(s.requests))
+	s.mux.Handle("GET /hooks", s.protect(s.hooks))
+	s.mux.Handle("GET /api/connections", s.protect(s.apiConnections))
+	s.mux.Handle("GET /api/dns", s.protect(s.apiDNS))
+	s.mux.Handle("GET /api/requests", s.protect(s.apiRequests))
 	return s
 }
 
@@ -134,32 +156,26 @@ func (s *Server) protect(h http.HandlerFunc) http.Handler {
 }
 
 type pageData struct {
-	Page     string
-	Auth     bool
-	Status   Status
-	Error    string
-	Next     string
-	Filter   filterView
-	Labels   []string
-	Records  []store.Record
-	OlderURL string
-	Stats    []store.LabelStats
-	Selected string
-	Top      []store.DomainCount
-	Total    store.LabelStats
-}
-
-// option is one entry in a filter dropdown. Group opens an <optgroup>
-// before it; EndGroup closes one after it.
-type option struct {
-	Value, Label, Group string
-	EndGroup            bool
+	Page       string
+	Auth       bool
+	Status     Status
+	Error      string
+	Next       string
+	Filter     filterView
+	Containers []string
+	Conns      []store.Conn
+	Lookups    []store.Lookup
+	Requests   []store.Request
+	OlderURL   string
 }
 
 type filterView struct {
-	Label, Domain, Status, AdGuard, Range string
-	Live                                  bool
+	Container, Text, Scope, Range string
+	Live                          bool
 }
+
+// Active reports whether any filter beyond the time range is set.
+func (f filterView) Active() bool { return f.Container != "" || f.Text != "" || f.Scope != "" }
 
 func (s *Server) currentStatus() Status {
 	if s.status == nil {
@@ -178,127 +194,181 @@ func (s *Server) render(w http.ResponseWriter, page string, d pageData) {
 	}
 }
 
-var ranges = map[string]time.Duration{"1h": time.Hour, "24h": 24 * time.Hour, "7d": 7 * 24 * time.Hour, "30d": 30 * 24 * time.Hour}
+var ranges = map[string]time.Duration{"1h": time.Hour, "24h": 24 * time.Hour, "7d": 7 * 24 * time.Hour}
 
-func (s *Server) parseFilter(r *http.Request, st Status) (filterView, store.Filter) {
+func parseFilter(r *http.Request) (filterView, store.Filter) {
 	q := r.URL.Query()
 	fv := filterView{
-		Label:   q.Get("container"),
-		Domain:  strings.TrimSpace(q.Get("domain")),
-		Status:  q.Get("status"),
-		AdGuard: q.Get("adguard"),
-		Range:   q.Get("range"),
-		Live:    q.Get("live") == "1",
+		Container: q.Get("container"),
+		Text:      strings.TrimSpace(q.Get("q")),
+		Scope:     q.Get("scope"),
+		Range:     q.Get("range"),
+		Live:      q.Get("live") == "1",
 	}
-	if !store.ValidStatus(fv.Status) {
-		fv.Status = ""
-	}
-	if !st.AdGuardEnabled || !store.ValidAdGuard(fv.AdGuard) {
-		fv.AdGuard = ""
+	if !validScope(fv.Scope) {
+		fv.Scope = ""
 	}
 	if _, ok := ranges[fv.Range]; !ok {
 		fv.Range = "24h"
 	}
-	now := time.Now()
-	f := store.Filter{Label: fv.Label, Domain: fv.Domain, Status: fv.Status, AdGuard: fv.AdGuard,
-		WaitingSince: now.Add(-st.MatchDeadline), Since: now.Add(-ranges[fv.Range]), Limit: 200}
+	f := store.Filter{Container: fv.Container, Text: fv.Text, Scopes: scopesFor(fv.Scope),
+		Since: time.Now().Add(-ranges[fv.Range]), Limit: 200}
 	if b, err := strconv.ParseInt(q.Get("before"), 10, 64); err == nil {
 		f.Before = b
+	}
+	if n, err := strconv.Atoi(q.Get("limit")); err == nil && n > 0 && n <= 1000 {
+		f.Limit = n
 	}
 	return fv, f
 }
 
-func (s *Server) queries(w http.ResponseWriter, r *http.Request) {
-	fv, f := s.parseFilter(r, s.currentStatus())
-	recs, err := s.store.Search(r.Context(), f)
+func (s *Server) page(w http.ResponseWriter, r *http.Request, name string, fill func(*pageData, store.Filter) (int, int64, error)) {
+	fv, f := parseFilter(r)
+	d := pageData{Filter: fv}
+	d.Containers, _ = s.store.Containers(r.Context())
+	n, lastID, err := fill(&d, f)
 	if err != nil {
 		s.fail(w, err)
 		return
 	}
-	labels, _ := s.store.AllLabels(r.Context())
-	d := pageData{Filter: fv, Labels: labels, Records: recs}
-	if len(recs) == f.Limit {
-		d.OlderURL = withQuery(r.URL, "before", strconv.FormatInt(recs[len(recs)-1].ID, 10))
+	if n == f.Limit && lastID > 0 {
+		d.OlderURL = withQuery(r.URL, "before", strconv.FormatInt(lastID, 10))
 	}
 	if f.Before > 0 {
 		d.Filter.Live = false // live refresh only makes sense on the newest page
 	}
-	s.render(w, "queries", d)
+	s.render(w, name, d)
 }
 
-func (s *Server) containers(w http.ResponseWriter, r *http.Request) {
-	fv, f := s.parseFilter(r, s.currentStatus())
-	stats, err := s.store.Labels(r.Context(), f.Since)
-	if err != nil {
-		s.fail(w, err)
-		return
-	}
-	d := pageData{Filter: fv, Stats: stats, Selected: fv.Label}
-	for _, st := range stats {
-		d.Total.Total += st.Total
-		d.Total.Blocked += st.Blocked
-	}
-	d.Top, err = s.store.TopDomains(r.Context(), fv.Label, f.Since, 25)
-	if err != nil {
-		s.fail(w, err)
-		return
-	}
-	s.render(w, "containers", d)
+func (s *Server) connections(w http.ResponseWriter, r *http.Request) {
+	s.page(w, r, "connections", func(d *pageData, f store.Filter) (int, int64, error) {
+		var err error
+		d.Conns, err = s.store.Conns(r.Context(), f)
+		if len(d.Conns) == 0 {
+			return 0, 0, err
+		}
+		return len(d.Conns), d.Conns[len(d.Conns)-1].ID, err
+	})
 }
 
-type apiRecord struct {
+func (s *Server) dns(w http.ResponseWriter, r *http.Request) {
+	s.page(w, r, "dns", func(d *pageData, f store.Filter) (int, int64, error) {
+		var err error
+		d.Lookups, err = s.store.Lookups(r.Context(), f)
+		if len(d.Lookups) == 0 {
+			return 0, 0, err
+		}
+		return len(d.Lookups), d.Lookups[len(d.Lookups)-1].ID, err
+	})
+}
+
+func (s *Server) requests(w http.ResponseWriter, r *http.Request) {
+	s.page(w, r, "requests", func(d *pageData, f store.Filter) (int, int64, error) {
+		var err error
+		d.Requests, err = s.store.Requests(r.Context(), f)
+		if len(d.Requests) == 0 {
+			return 0, 0, err
+		}
+		return len(d.Requests), d.Requests[len(d.Requests)-1].ID, err
+	})
+}
+
+func (s *Server) hooks(w http.ResponseWriter, r *http.Request) {
+	fv, _ := parseFilter(r)
+	s.render(w, "hooks", pageData{Filter: fv})
+}
+
+type apiConn struct {
+	ID         int64     `json:"id"`
+	First      time.Time `json:"first"`
+	Last       time.Time `json:"last"`
+	Container  string    `json:"container"`
+	Project    string    `json:"project,omitempty"`
+	Proto      string    `json:"proto"`
+	DstIP      string    `json:"dst_ip"`
+	DstPort    int       `json:"dst_port"`
+	Name       string    `json:"name,omitempty"`
+	NameSource string    `json:"name_source,omitempty"`
+	Scope      string    `json:"scope"`
+	Peer       string    `json:"peer,omitempty"`
+	Count      int       `json:"count"`
+}
+
+type apiLookup struct {
 	ID        int64     `json:"id"`
 	Time      time.Time `json:"time"`
-	Source    string    `json:"source"`
 	Container string    `json:"container"`
+	Project   string    `json:"project,omitempty"`
+	Server    string    `json:"server"`
 	Name      string    `json:"name"`
 	Type      string    `json:"type"`
-	ClientIP  string    `json:"client_ip"`
-	Server    string    `json:"server,omitempty"`
+	Answered  bool      `json:"answered"`
 	RCode     string    `json:"rcode,omitempty"`
 	Answers   []string  `json:"answers,omitempty"`
 	LatencyMs float64   `json:"latency_ms,omitempty"`
-	Blocked   bool      `json:"blocked"`
-	// Matched is true when AdGuard's log has this query: a captured query
-	// matched to its AdGuard entry, or one only seen in AdGuard's log.
-	Matched    bool   `json:"adguard_matched"`
-	State      string `json:"adguard_status,omitempty"`
-	Reason     string `json:"adguard_reason,omitempty"`
-	ReasonText string `json:"adguard_reason_text,omitempty"`
-	Rule       string `json:"adguard_rule,omitempty"`
-	List       string `json:"adguard_list,omitempty"`
 }
 
-func (s *Server) apiQueries(w http.ResponseWriter, r *http.Request) {
-	st := s.currentStatus()
-	_, f := s.parseFilter(r, st)
-	if n, err := strconv.Atoi(r.URL.Query().Get("limit")); err == nil {
-		f.Limit = n
-	}
-	recs, err := s.store.Search(r.Context(), f)
+type apiRequest struct {
+	ID        int64     `json:"id"`
+	First     time.Time `json:"first"`
+	Last      time.Time `json:"last"`
+	Container string    `json:"container"`
+	Project   string    `json:"project,omitempty"`
+	Method    string    `json:"method"`
+	Host      string    `json:"host,omitempty"`
+	Path      string    `json:"path"`
+	DstIP     string    `json:"dst_ip"`
+	DstPort   int       `json:"dst_port"`
+	Count     int       `json:"count"`
+}
+
+func (s *Server) apiConnections(w http.ResponseWriter, r *http.Request) {
+	_, f := parseFilter(r)
+	conns, err := s.store.Conns(r.Context(), f)
 	if err != nil {
 		s.fail(w, err)
 		return
 	}
-	out := make([]apiRecord, 0, len(recs))
-	for _, rec := range recs {
-		a := apiRecord{
-			ID: rec.ID, Time: rec.Time, Source: rec.Source, Container: rec.Label, Name: rec.Name, Type: rec.Type,
-			ClientIP: rec.ClientIP, Server: rec.Server, RCode: rec.RCode, Answers: rec.Answers,
-			LatencyMs: float64(rec.Latency.Microseconds()) / 1000, Blocked: rec.Blocked,
-			Matched: rec.Source == store.SourceAdGuard || rec.AdGuard.Matched,
-			Reason:  rec.AdGuard.Reason, Rule: rec.AdGuard.Rule, List: rec.AdGuard.List,
-		}
-		if rec.AdGuard.Reason != "" {
-			a.ReasonText = adguard.ReasonText(rec.AdGuard.Reason)
-		}
-		if st.AdGuardEnabled {
-			a.State = agState(rec, st.MatchDeadline)
-		}
-		out = append(out, a)
+	out := make([]apiConn, 0, len(conns))
+	for _, c := range conns {
+		out = append(out, apiConn{c.ID, c.First, c.Last, c.Container, c.Project, c.Proto, c.DstIP, c.DstPort,
+			c.Name, c.NameSource, c.Scope, c.Peer, c.Count})
 	}
+	writeJSON(w, out)
+}
+
+func (s *Server) apiDNS(w http.ResponseWriter, r *http.Request) {
+	_, f := parseFilter(r)
+	ls, err := s.store.Lookups(r.Context(), f)
+	if err != nil {
+		s.fail(w, err)
+		return
+	}
+	out := make([]apiLookup, 0, len(ls))
+	for _, l := range ls {
+		out = append(out, apiLookup{l.ID, l.Time, l.Container, l.Project, l.Server, l.Name, l.Type, l.Answered,
+			l.RCode, l.Answers, float64(l.Latency.Microseconds()) / 1000})
+	}
+	writeJSON(w, out)
+}
+
+func (s *Server) apiRequests(w http.ResponseWriter, r *http.Request) {
+	_, f := parseFilter(r)
+	rs, err := s.store.Requests(r.Context(), f)
+	if err != nil {
+		s.fail(w, err)
+		return
+	}
+	out := make([]apiRequest, 0, len(rs))
+	for _, q := range rs {
+		out = append(out, apiRequest{q.ID, q.First, q.Last, q.Container, q.Project, q.Method, q.Host, q.Path, q.DstIP, q.DstPort, q.Count})
+	}
+	writeJSON(w, out)
+}
+
+func writeJSON(w http.ResponseWriter, v any) {
 	w.Header().Set("Content-Type", "application/json")
-	json.NewEncoder(w).Encode(out)
+	json.NewEncoder(w).Encode(v)
 }
 
 func (s *Server) loginPage(w http.ResponseWriter, r *http.Request) {
@@ -344,35 +414,60 @@ func safeNext(n string) string {
 	return n
 }
 
-// agState says where a record stands with AdGuard's log: "adguard_only",
-// "matched", "waiting" (not matched yet, still inside the match deadline)
-// or "not_in_adguard".
-func agState(rec store.Record, deadline time.Duration) string {
-	switch {
-	case rec.Source == store.SourceAdGuard:
-		return "adguard_only"
-	case rec.AdGuard.Matched:
-		return "matched"
-	case time.Since(rec.Time) < deadline:
-		return "waiting"
+// serverLabel names the DNS server a lookup went to.
+func serverLabel(addr string) string {
+	host, port, err := net.SplitHostPort(addr)
+	if err != nil {
+		return addr
 	}
-	return "not_in_adguard"
+	if host == "127.0.0.11" {
+		return "Docker DNS"
+	}
+	if port == "53" {
+		return host
+	}
+	return addr
 }
 
-// sentTo returns the server's address when a query went somewhere other
-// than AdGuard, and "" otherwise or when AdGuard's address isn't known.
-func sentTo(server string, adguardIPs []string) string {
-	if server == "" || len(adguardIPs) == 0 {
+// howNamed explains where a connection's name came from.
+func howNamed(source string) string {
+	switch source {
+	case store.NameTLS:
+		return "the hostname the app sent when starting TLS"
+	case store.NameHTTP:
+		return "the Host header of a plain HTTP request"
+	case store.NameDNS:
+		return "this container's earlier DNS lookup"
+	case store.NameContainer:
+		return "Docker's list of containers"
+	}
+	return ""
+}
+
+func scopeText(scope string) string {
+	switch scope {
+	case store.ScopeExternal:
+		return "internet"
+	case store.ScopeLAN:
+		return "LAN"
+	case store.ScopeInternal:
+		return "container"
+	case store.ScopeHost:
+		return "Docker host"
+	case store.ScopeLocalhost:
+		return "inside"
+	case store.ScopeDockerDNS:
+		return "Docker DNS"
+	}
+	return scope
+}
+
+// perRun is a hook's average time per run, or "" without bpf_stats.
+func perRun(h probe.HookStat) string {
+	if h.RunCount == 0 || h.RunTime == 0 {
 		return ""
 	}
-	host, _, err := net.SplitHostPort(server)
-	if err != nil {
-		host = server
-	}
-	if slices.Contains(adguardIPs, host) {
-		return ""
-	}
-	return host
+	return strconv.FormatInt(int64(h.RunTime)/int64(h.RunCount), 10) + " ns"
 }
 
 // hue gives each container a stable colour.
@@ -422,17 +517,6 @@ func ago(t time.Time) string {
 		return strconv.Itoa(int(d.Hours())) + " h ago"
 	}
 	return t.Local().Format("Jan 2")
-}
-
-func pct(part, total int) string {
-	if total == 0 {
-		return "0%"
-	}
-	p := float64(part) * 100 / float64(total)
-	if p > 0 && p < 1 {
-		return "<1%"
-	}
-	return strconv.Itoa(int(p+0.5)) + "%"
 }
 
 // withQuery returns the URL's path and query with one parameter replaced.

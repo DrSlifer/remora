@@ -4,6 +4,7 @@ import (
 	"context"
 	"log/slog"
 	"net/netip"
+	"strings"
 	"sync"
 	"time"
 )
@@ -11,17 +12,37 @@ import (
 // LabelKey is the container label that overrides the displayed name.
 const LabelKey = "remora.name"
 
-// Owner identifies the container that held an IP.
+// ProjectKey is the label Docker Compose puts on every container it starts.
+const ProjectKey = "com.docker.compose.project"
+
+// Owner describes a container.
 type Owner struct {
 	ContainerID string
 	Name        string // container name
 	Label       string // remora.name label, or Name
-	Network     string
+	Project     string // compose project, or ""
+	Image       string
+	// NetworkMode is "host", "container:<id>", or a network name.
+	NetworkMode string
+	Network     string // for IP lookups: the network the IP is on
+}
+
+// HostNetwork reports whether the container uses the host's network.
+func (o Owner) HostNetwork() bool { return o.NetworkMode == "host" }
+
+// SharedWith returns the ID of the container whose network this one joined
+// with network_mode: container:<id>, or "".
+func (o Owner) SharedWith() string {
+	id, _ := strings.CutPrefix(o.NetworkMode, "container:")
+	if id == o.NetworkMode {
+		return ""
+	}
+	return id
 }
 
 type ownerEntry struct {
 	Owner
-	gone time.Time // zero while the container still has the IP
+	gone time.Time // zero while the container still exists
 }
 
 // Source is the part of Client the index needs.
@@ -31,18 +52,19 @@ type Source interface {
 	Events(ctx context.Context, fn func(Event)) error
 }
 
-// Index maps container IPs to containers and knows which interfaces are
-// Docker bridges. When a container goes away its IPs stay resolvable for
-// Grace, so queries captured just before it stopped are still attributed.
+// Index maps container IDs and IPs to containers, and knows the host's
+// gateway address on each bridge. Containers that go away stay resolvable
+// for Grace, so late events from them still get a name.
 type Index struct {
 	src   Source
 	log   *slog.Logger
 	Grace time.Duration
 
-	mu      sync.RWMutex
-	byIP    map[netip.Addr]ownerEntry
-	bridges map[string]string // interface -> network name
-	ready   bool
+	mu       sync.RWMutex
+	byIP     map[netip.Addr]ownerEntry
+	byID     map[string]ownerEntry
+	gateways map[netip.Addr]bool
+	running  int
 
 	refresh     chan struct{}
 	lastOnMiss  time.Time
@@ -52,63 +74,77 @@ type Index struct {
 // NewIndex returns an empty index. Call Run to fill and maintain it.
 func NewIndex(src Source, log *slog.Logger) *Index {
 	return &Index{
-		src: src, log: log, Grace: 2 * time.Minute,
-		byIP: map[netip.Addr]ownerEntry{}, bridges: map[string]string{},
+		src: src, log: log, Grace: 10 * time.Minute,
+		byIP: map[netip.Addr]ownerEntry{}, byID: map[string]ownerEntry{}, gateways: map[netip.Addr]bool{},
 		refresh: make(chan struct{}, 1),
 	}
 }
 
-// IsBridge reports whether name is a Docker bridge interface.
-func (x *Index) IsBridge(name string) bool {
+// Running returns how many containers were running at the last sync.
+func (x *Index) Running() int {
 	x.mu.RLock()
 	defer x.mu.RUnlock()
-	_, ok := x.bridges[name]
-	return ok
+	return x.running
 }
 
-// BridgeCount returns how many Docker bridges are known.
-func (x *Index) BridgeCount() int {
+// IsGateway reports whether ip is the host's address on a Docker bridge.
+func (x *Index) IsGateway(ip netip.Addr) bool {
 	x.mu.RLock()
 	defer x.mu.RUnlock()
-	return len(x.bridges)
+	return x.gateways[ip.Unmap()]
 }
 
-// Ready reports whether the index has loaded at least once.
-func (x *Index) Ready() bool {
-	x.mu.RLock()
-	defer x.mu.RUnlock()
-	return x.ready
-}
-
-// Lookup returns the container that holds ip. On a miss it triggers a
-// resync (at most every 2 seconds) and tries once more, which covers a
-// container that queried before its start event was processed.
-func (x *Index) Lookup(ctx context.Context, ip netip.Addr) (Owner, bool) {
-	if o, ok := x.lookup(ip); ok {
+// ByID returns the container with this ID, running or stopped. On a miss it
+// resyncs (at most every 500 ms) and tries again, which covers a container whose start
+// event hasn't been processed yet.
+func (x *Index) ByID(ctx context.Context, id string) (Owner, bool) {
+	get := func() (Owner, bool) {
+		x.mu.RLock()
+		defer x.mu.RUnlock()
+		e, ok := x.byID[id]
+		return e.Owner, ok
+	}
+	if o, ok := get(); ok {
 		return o, true
 	}
-	x.missLimiter.Lock()
-	if time.Since(x.lastOnMiss) < 2*time.Second {
-		x.missLimiter.Unlock()
+	if !x.resyncOnMiss(ctx) {
 		return Owner{}, false
+	}
+	return get()
+}
+
+// Lookup returns the container holding ip, resyncing on a miss like ByID.
+func (x *Index) Lookup(ctx context.Context, ip netip.Addr) (Owner, bool) {
+	if o, ok := x.Peek(ip); ok {
+		return o, true
+	}
+	if !x.resyncOnMiss(ctx) {
+		return Owner{}, false
+	}
+	return x.Peek(ip)
+}
+
+// Peek is Lookup without the resync.
+func (x *Index) Peek(ip netip.Addr) (Owner, bool) {
+	x.mu.RLock()
+	defer x.mu.RUnlock()
+	e, ok := x.byIP[ip.Unmap()]
+	return e.Owner, ok
+}
+
+func (x *Index) resyncOnMiss(ctx context.Context) bool {
+	x.missLimiter.Lock()
+	if time.Since(x.lastOnMiss) < 500*time.Millisecond {
+		x.missLimiter.Unlock()
+		return false
 	}
 	x.lastOnMiss = time.Now()
 	x.missLimiter.Unlock()
 	if err := x.Sync(ctx); err != nil {
 		x.log.Warn("docker resync failed", "err", err)
+		return false
 	}
-	return x.lookup(ip)
-}
-
-// Peek is Lookup without the resync on a miss, for addresses that are
-// usually not containers (other LAN clients in AdGuard's log).
-func (x *Index) Peek(ip netip.Addr) (Owner, bool) { return x.lookup(ip) }
-
-func (x *Index) lookup(ip netip.Addr) (Owner, bool) {
-	x.mu.RLock()
-	defer x.mu.RUnlock()
-	e, ok := x.byIP[ip.Unmap()]
-	return e.Owner, ok
+	return true
 }
 
 // Sync reloads containers and networks from Docker.
@@ -122,21 +158,31 @@ func (x *Index) Sync(ctx context.Context) error {
 		return err
 	}
 	now := time.Now()
-	bridges := make(map[string]string, len(nets))
+	gateways := map[netip.Addr]bool{}
 	for _, n := range nets {
-		bridges[n.Interface] = n.Name
-	}
-	current := map[netip.Addr]Owner{}
-	for _, c := range cts {
-		label := c.Labels[LabelKey]
-		if label == "" {
-			label = c.Name
+		for _, g := range n.Gateways {
+			gateways[g] = true
 		}
+	}
+	ips := map[netip.Addr]Owner{}
+	ids := map[string]Owner{}
+	running := 0
+	for _, c := range cts {
+		if c.State == "running" || c.State == "" {
+			running++
+		}
+		o := Owner{ContainerID: c.ID, Name: c.Name, Label: c.Labels[LabelKey], Project: c.Labels[ProjectKey],
+			Image: c.Image, NetworkMode: c.NetworkMode}
+		if o.Label == "" {
+			o.Label = c.Name
+		}
+		ids[c.ID] = o
 		for netName, ep := range c.Networks {
-			o := Owner{ContainerID: c.ID, Name: c.Name, Label: label, Network: netName}
+			on := o
+			on.Network = netName
 			for _, a := range []netip.Addr{ep.IPv4, ep.IPv6} {
 				if a.IsValid() {
-					current[a.Unmap()] = o
+					ips[a.Unmap()] = on
 				}
 			}
 		}
@@ -144,29 +190,40 @@ func (x *Index) Sync(ctx context.Context) error {
 
 	x.mu.Lock()
 	defer x.mu.Unlock()
-	for ip, e := range x.byIP {
-		if _, still := current[ip]; still {
+	age(x.byIP, ips, now, x.Grace)
+	age(x.byID, ids, now, x.Grace)
+	for ip, o := range ips {
+		x.byIP[ip] = ownerEntry{Owner: o}
+	}
+	for id, o := range ids {
+		x.byID[id] = ownerEntry{Owner: o}
+	}
+	x.gateways = gateways
+	x.running = running
+	return nil
+}
+
+// age marks entries missing from current as gone, and deletes them once
+// they have been gone longer than grace.
+func age[K comparable](m map[K]ownerEntry, current map[K]Owner, now time.Time, grace time.Duration) {
+	for k, e := range m {
+		if _, still := current[k]; still {
 			continue
 		}
 		switch {
 		case e.gone.IsZero():
 			e.gone = now
-			x.byIP[ip] = e
-		case now.Sub(e.gone) > x.Grace:
-			delete(x.byIP, ip)
+			m[k] = e
+		case now.Sub(e.gone) > grace:
+			delete(m, k)
 		}
 	}
-	for ip, o := range current {
-		x.byIP[ip] = ownerEntry{Owner: o}
-	}
-	x.bridges = bridges
-	x.ready = true
-	return nil
 }
 
 // Run keeps the index current: it resyncs on Docker events (debounced),
-// every minute, and reconnects the event stream when it drops.
-func (x *Index) Run(ctx context.Context) {
+// every minute, and reconnects the event stream when it drops. onChange, if
+// set, is called after each resync triggered by an event.
+func (x *Index) Run(ctx context.Context, onChange func()) {
 	go x.watchEvents(ctx)
 	tick := time.NewTicker(time.Minute)
 	defer tick.Stop()
@@ -181,6 +238,9 @@ func (x *Index) Run(ctx context.Context) {
 		case <-debounce.C:
 			if err := x.Sync(ctx); err != nil && ctx.Err() == nil {
 				x.log.Warn("docker sync failed", "err", err)
+			}
+			if onChange != nil {
+				onChange()
 			}
 		case <-tick.C:
 			if err := x.Sync(ctx); err != nil && ctx.Err() == nil {

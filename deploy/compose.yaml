@@ -1,40 +1,48 @@
-# remora on Unraid. Before the first start:
-#   - give Docker an explicit DNS server ("dns": ["10.0.1.2"] in daemon.json,
-#     then restart Docker). Without it remora sees no
-#     container queries; the README explains why.
+# remora on Unraid (Docker's cgroupfs driver). Before the first start:
 #   - set REMORA_PASSWORD (or use REMORA_PASSWORD_FILE)
-#   - create an AdGuard Home user for remora and fill in the REMORA_ADGUARD_* values
 #   - set TZ to your time zone
 services:
   remora:
-    image: ghcr.io/drslifer/remora:latest
+    image: ghcr.io/drslifer/remora:v2
     container_name: remora
     restart: unless-stopped
-    # Required: the Docker bridges only exist in the host's network namespace.
-    network_mode: host
-    # remora starts as root only to open its capture socket and chown /data,
-    # then drops to PUID/PGID with no capabilities left.
+    ports:
+      - "8053:8053"
+    # Used only to attach the kernel programs and chown /data at startup;
+    # remora then drops to PUID/PGID with no capabilities left.
     cap_drop: [ALL]
-    cap_add: [NET_RAW, SETUID, SETGID, CHOWN]
+    cap_add: [BPF, NET_ADMIN, SETUID, SETGID, CHOWN]
     security_opt:
       - no-new-privileges:true
+    mem_limit: 256m
     environment:
       PUID: "99"
       PGID: "100"
       TZ: "Etc/UTC"
-      REMORA_LISTEN: ":8053"
       REMORA_USERNAME: "admin"
       REMORA_PASSWORD: "change-me"
-      # REMORA_AUTH: "none"   # only when Traefik forward-auth (e.g. Pocket ID) protects remora
-      REMORA_ADGUARD_URL: "http://10.0.1.2:3000"   # the address you open AdGuard's web UI at, port included
-      REMORA_ADGUARD_USERNAME: "remora"
-      REMORA_ADGUARD_PASSWORD: "change-me"
-      # Docker through a socket proxy instead of the socket mount below. The
-      # proxy must allow CONTAINERS, NETWORKS and EVENTS, and listen on a host
-      # port, because remora on host networking can't resolve container names.
-      # DOCKER_HOST: "tcp://127.0.0.1:2375"
+      # REMORA_AUTH: "none"   # only when forward auth in front of remora handles login
+      DOCKER_HOST: "tcp://remora-socket-proxy:2375"
     volumes:
       - /mnt/user/appdata/remora:/data
-      # Note: :ro makes the socket file read-only, not the Docker API.
-      # Prefer the socket proxy above.
+      # Docker's cgroup folder only. Never mount /sys/fs/cgroup itself.
+      - /sys/fs/cgroup/docker:/docker-cgroup:ro
+    depends_on: [remora-socket-proxy]
+
+  # Read-only Docker API with only what remora needs. Without it, remove
+  # DOCKER_HOST above and mount /var/run/docker.sock:/var/run/docker.sock:ro
+  # on remora instead (that gives full control of Docker).
+  remora-socket-proxy:
+    image: lscr.io/linuxserver/socket-proxy:latest
+    container_name: remora-socket-proxy
+    restart: unless-stopped
+    read_only: true
+    tmpfs: [/run]
+    environment:
+      CONTAINERS: "1"
+      NETWORKS: "1"
+      EVENTS: "1"
+      INFO: "1"
+      POST: "0"
+    volumes:
       - /var/run/docker.sock:/var/run/docker.sock:ro

@@ -1,0 +1,27 @@
+{{define "title"}}Connections – remora{{end}}
+{{define "content"}}
+{{template "filters" .}}
+{{if .Conns}}
+<table class="log">
+  <thead>
+    <tr><th class="t">Last seen</th><th>Container</th><th>Destination</th><th class="ty">Port</th><th>Where</th><th class="num">Count</th></tr>
+  </thead>
+  <tbody>
+  {{range .Conns}}
+    <tr style="--h: {{hue .Container}}">
+      <td class="t" title="First seen {{clock .First}}">{{clock .Last}}</td>
+      <td class="who"><a href="/?container={{.Container}}&amp;range={{$.Filter.Range}}&amp;scope={{$.Filter.Scope}}"{{if .Project}} title="Compose project {{.Project}}"{{end}}>{{.Container}}</a></td>
+      <td class="dom">
+        {{if .Name}}<span class="name" title="Named from {{how .NameSource}}">{{.Name}}</span><span class="ans">{{.DstIP}}</span>
+        {{else}}<span class="name ip">{{.DstIP}}</span><span class="ans">no name: the app connected without a DNS lookup remora saw, and sent no hostname</span>{{end}}
+      </td>
+      <td class="ty">{{.Proto}} {{.DstPort}}</td>
+      <td class="res"><span class="tag scope-{{.Scope}}">{{scopeText .Scope}}</span></td>
+      <td class="num">{{.Count}}</td>
+    </tr>
+  {{end}}
+  </tbody>
+</table>
+{{if .OlderURL}}<p class="more"><a href="{{.OlderURL}}">Show older connections</a></p>{{end}}
+{{else}}{{template "empty" .}}{{end}}
+{{end}}

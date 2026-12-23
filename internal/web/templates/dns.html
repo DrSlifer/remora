@@ -1,0 +1,29 @@
+{{define "title"}}DNS – remora{{end}}
+{{define "content"}}
+{{template "filters" .}}
+{{if .Lookups}}
+<table class="log">
+  <thead>
+    <tr><th class="t">Time</th><th>Container</th><th>Name</th><th class="ty">Type</th><th>Result</th><th class="num">Took</th></tr>
+  </thead>
+  <tbody>
+  {{range .Lookups}}
+    <tr style="--h: {{hue .Container}}">
+      <td class="t">{{clock .Time}}</td>
+      <td class="who"><a href="/dns?container={{.Container}}&amp;range={{$.Filter.Range}}">{{.Container}}</a></td>
+      <td class="dom"><span class="name">{{.Name}}</span>{{if .Answers}}<span class="ans">{{answers .Answers}}</span>{{end}}</td>
+      <td class="ty">{{.Type}}</td>
+      <td class="res">
+        {{if not .Answered}}<span class="tag none" title="No reply within 5 seconds">no answer</span>
+        {{else if ne .RCode "NOERROR"}}<span class="tag rcode">{{.RCode}}</span>
+        {{else}}<span class="tag ok">answered</span>{{end}}
+        <span class="src">asked {{server .Server}}</span>
+      </td>
+      <td class="num">{{ms .Latency}}</td>
+    </tr>
+  {{end}}
+  </tbody>
+</table>
+{{if .OlderURL}}<p class="more"><a href="{{.OlderURL}}">Show older lookups</a></p>{{end}}
+{{else}}{{template "empty" .}}{{end}}
+{{end}}

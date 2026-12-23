@@ -36,13 +36,15 @@ func ctr(id, name, label, net, ip string) Container {
 		Networks: map[string]Endpoint{net: {IPv4: netip.MustParseAddr(ip)}}}
 }
 
-func TestIndexLabelsAndBridges(t *testing.T) {
+func TestIndexLabelsAndGateways(t *testing.T) {
+	ha := Container{ID: "h", Name: "homeassistant", NetworkMode: "host", Labels: map[string]string{ProjectKey: "home"}}
 	src := &fakeSource{
 		cts: []Container{
 			ctr("a", "sonarr", "", "arr", "172.18.0.5"),
 			ctr("b", "immich_server", "immich", "immich", "172.19.0.3"),
+			ha,
 		},
-		nets: []Network{{Name: "arr", Interface: "br-5a5d9dd29064"}, {Name: "bridge", Interface: "docker0"}},
+		nets: []Network{{Name: "arr", Gateways: []netip.Addr{netip.MustParseAddr("172.18.0.1")}}},
 	}
 	x := NewIndex(src, quiet)
 	if err := x.Sync(context.Background()); err != nil {
@@ -56,8 +58,15 @@ func TestIndexLabelsAndBridges(t *testing.T) {
 	if o.Label != "immich" || o.Name != "immich_server" {
 		t.Fatalf("label override = %+v", o)
 	}
-	if !x.IsBridge("docker0") || !x.IsBridge("br-5a5d9dd29064") || x.IsBridge("bond0") {
-		t.Fatal("bridge detection wrong")
+	if !x.IsGateway(netip.MustParseAddr("172.18.0.1")) || x.IsGateway(netip.MustParseAddr("172.18.0.5")) {
+		t.Fatal("gateway detection wrong")
+	}
+	o, ok = x.ByID(context.Background(), "h")
+	if !ok || !o.HostNetwork() || o.Project != "home" || o.Label != "homeassistant" {
+		t.Fatalf("by ID = %+v %v", o, ok)
+	}
+	if (Owner{NetworkMode: "container:abc"}).SharedWith() != "abc" || (Owner{NetworkMode: "arr"}).SharedWith() != "" {
+		t.Fatal("SharedWith wrong")
 	}
 }
 
@@ -70,13 +79,13 @@ func TestIndexGraceAndReuse(t *testing.T) {
 
 	src.cts = nil // container stopped
 	must(t, x.Sync(ctx))
-	if o, ok := x.lookup(netip.MustParseAddr("172.20.0.2")); !ok || o.Name != "old" {
+	if o, ok := x.Peek(netip.MustParseAddr("172.20.0.2")); !ok || o.Name != "old" {
 		t.Fatal("stopped container should resolve during grace")
 	}
 
 	src.cts = []Container{ctr("b", "new", "", "n", "172.20.0.2")} // IP reused
 	must(t, x.Sync(ctx))
-	if o, _ := x.lookup(netip.MustParseAddr("172.20.0.2")); o.Name != "new" {
+	if o, _ := x.Peek(netip.MustParseAddr("172.20.0.2")); o.Name != "new" {
 		t.Fatalf("reused IP should map to the new container, got %q", o.Name)
 	}
 
@@ -84,7 +93,7 @@ func TestIndexGraceAndReuse(t *testing.T) {
 	must(t, x.Sync(ctx))
 	time.Sleep(60 * time.Millisecond)
 	must(t, x.Sync(ctx))
-	if _, ok := x.lookup(netip.MustParseAddr("172.20.0.2")); ok {
+	if _, ok := x.Peek(netip.MustParseAddr("172.20.0.2")); ok {
 		t.Fatal("entry should expire after grace")
 	}
 }
@@ -103,6 +112,7 @@ func TestClientAgainstFakeEngine(t *testing.T) {
 		case "/containers/json":
 			json.NewEncoder(w).Encode([]map[string]any{{
 				"Id": "abc", "Names": []string{"/sonarr"}, "Labels": map[string]string{},
+				"HostConfig": map[string]string{"NetworkMode": "arr"},
 				"NetworkSettings": map[string]any{"Networks": map[string]any{
 					"arr": map[string]string{"IPAddress": "172.18.0.5", "GlobalIPv6Address": ""}}},
 			}})
@@ -111,9 +121,9 @@ func TestClientAgainstFakeEngine(t *testing.T) {
 				t.Errorf("networks filter = %q", r.URL.Query().Get("filters"))
 			}
 			json.NewEncoder(w).Encode([]map[string]any{
-				{"Id": "5a5d9dd29064aaaa", "Name": "arr", "Driver": "bridge", "Options": map[string]string{}},
-				{"Id": "d37fe144628ebbbb", "Name": "bridge", "Driver": "bridge",
-					"Options": map[string]string{"com.docker.network.bridge.name": "docker0"}},
+				{"Id": "5a5d9dd29064aaaa", "Name": "arr", "Driver": "bridge",
+					"IPAM": map[string]any{"Config": []map[string]string{{"Subnet": "172.18.0.0/16", "Gateway": "172.18.0.1"}}}},
+				{"Id": "d37fe144628ebbbb", "Name": "bridge", "Driver": "bridge"},
 			})
 		default:
 			http.NotFound(w, r)
@@ -124,12 +134,12 @@ func TestClientAgainstFakeEngine(t *testing.T) {
 	must(t, err)
 	cts, err := c.Containers(context.Background())
 	must(t, err)
-	if len(cts) != 1 || cts[0].Name != "sonarr" || cts[0].Networks["arr"].IPv4.String() != "172.18.0.5" {
+	if len(cts) != 1 || cts[0].Name != "sonarr" || cts[0].NetworkMode != "arr" || cts[0].Networks["arr"].IPv4.String() != "172.18.0.5" {
 		t.Fatalf("containers = %+v", cts)
 	}
 	nets, err := c.BridgeNetworks(context.Background())
 	must(t, err)
-	if len(nets) != 2 || nets[0].Interface != "br-5a5d9dd29064" || nets[1].Interface != "docker0" {
+	if len(nets) != 2 || len(nets[0].Gateways) != 1 || nets[0].Gateways[0].String() != "172.18.0.1" || len(nets[1].Gateways) != 0 {
 		t.Fatalf("networks = %+v", nets)
 	}
 }

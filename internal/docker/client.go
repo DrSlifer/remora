@@ -1,5 +1,5 @@
 // Package docker is a minimal read-only Docker Engine API client: list
-// containers and networks, and watch events. It works against the socket or
+// containers and networks, read the engine's info, and watch events. It works against the socket or
 // a socket proxy that allows only those endpoints.
 package docker
 
@@ -58,10 +58,13 @@ func SocketPath(dockerHost string) string {
 
 // Container is the subset of a container remora uses.
 type Container struct {
-	ID       string
-	Name     string
-	Labels   map[string]string
-	Networks map[string]Endpoint // keyed by network name
+	ID          string
+	Name        string
+	State       string // "running", "exited", ...
+	Image       string
+	Labels      map[string]string
+	NetworkMode string              // "host", "container:<id>", a network name, ...
+	Networks    map[string]Endpoint // keyed by network name
 }
 
 // Endpoint is a container's address on one network.
@@ -70,11 +73,11 @@ type Endpoint struct {
 	IPv6 netip.Addr
 }
 
-// Network is a Docker bridge network and the Linux bridge behind it.
+// Network is a Docker bridge network.
 type Network struct {
-	ID        string
-	Name      string
-	Interface string
+	ID       string
+	Name     string
+	Gateways []netip.Addr // the host's addresses on this network
 }
 
 func (c *Client) get(ctx context.Context, path string, query url.Values, out any) error {
@@ -100,12 +103,16 @@ func (c *Client) get(ctx context.Context, path string, query url.Values, out any
 	return json.NewDecoder(resp.Body).Decode(out)
 }
 
-// Containers lists running containers.
+// Containers lists all containers, stopped ones included, so events from a
+// container that has just exited can still be named.
 func (c *Client) Containers(ctx context.Context) ([]Container, error) {
 	var raw []struct {
 		ID              string
 		Names           []string
+		State           string
+		Image           string
 		Labels          map[string]string
+		HostConfig      struct{ NetworkMode string }
 		NetworkSettings struct {
 			Networks map[string]struct {
 				IPAddress         string
@@ -113,12 +120,12 @@ func (c *Client) Containers(ctx context.Context) ([]Container, error) {
 			}
 		}
 	}
-	if err := c.get(ctx, "/containers/json", nil, &raw); err != nil {
+	if err := c.get(ctx, "/containers/json", url.Values{"all": {"1"}}, &raw); err != nil {
 		return nil, err
 	}
 	out := make([]Container, 0, len(raw))
 	for _, r := range raw {
-		ct := Container{ID: r.ID, Labels: r.Labels, Networks: map[string]Endpoint{}}
+		ct := Container{ID: r.ID, State: r.State, Image: r.Image, Labels: r.Labels, NetworkMode: r.HostConfig.NetworkMode, Networks: map[string]Endpoint{}}
 		if len(r.Names) > 0 {
 			ct.Name = strings.TrimPrefix(r.Names[0], "/")
 		}
@@ -133,13 +140,15 @@ func (c *Client) Containers(ctx context.Context) ([]Container, error) {
 	return out, nil
 }
 
-// BridgeNetworks lists bridge networks with their Linux interface names.
+// BridgeNetworks lists bridge networks with their gateway addresses.
 func (c *Client) BridgeNetworks(ctx context.Context) ([]Network, error) {
 	var raw []struct {
-		ID      string `json:"Id"`
-		Name    string
-		Driver  string
-		Options map[string]string
+		ID     string `json:"Id"`
+		Name   string
+		Driver string
+		IPAM   struct {
+			Config []struct{ Gateway string }
+		}
 	}
 	q := url.Values{"filters": {`{"driver":["bridge"]}`}}
 	if err := c.get(ctx, "/networks", q, &raw); err != nil {
@@ -150,13 +159,29 @@ func (c *Client) BridgeNetworks(ctx context.Context) ([]Network, error) {
 		if r.Driver != "bridge" {
 			continue
 		}
-		iface := r.Options["com.docker.network.bridge.name"]
-		if iface == "" && len(r.ID) >= 12 {
-			iface = "br-" + r.ID[:12]
+		n := Network{ID: r.ID, Name: r.Name}
+		for _, cfg := range r.IPAM.Config {
+			if a, err := netip.ParseAddr(cfg.Gateway); err == nil {
+				n.Gateways = append(n.Gateways, a.Unmap())
+			}
 		}
-		out = append(out, Network{ID: r.ID, Name: r.Name, Interface: iface})
+		out = append(out, n)
 	}
 	return out, nil
+}
+
+// Info is the part of the engine's /info remora uses.
+type Info struct {
+	CgroupDriver  string
+	CgroupVersion string
+	ServerVersion string
+}
+
+// Info reads the engine's /info. A socket proxy must allow INFO.
+func (c *Client) Info(ctx context.Context) (Info, error) {
+	var i Info
+	err := c.get(ctx, "/info", nil, &i)
+	return i, err
 }
 
 // Event is a Docker event, reduced to what remora uses.

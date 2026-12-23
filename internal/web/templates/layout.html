@@ -14,8 +14,10 @@
 <header class="top">
   <a class="brand" href="/"><img src="/static/icon.svg" alt="" width="22" height="22">remora</a>
   <nav>
-    <a href="/?range={{.Filter.Range}}"{{if eq .Page "queries"}} aria-current="page"{{end}}>Queries</a>
-    <a href="/containers?range={{.Filter.Range}}"{{if eq .Page "containers"}} aria-current="page"{{end}}>Containers</a>
+    <a href="/?range={{.Filter.Range}}"{{if eq .Page "connections"}} aria-current="page"{{end}}>Connections</a>
+    <a href="/dns?range={{.Filter.Range}}"{{if eq .Page "dns"}} aria-current="page"{{end}}>DNS</a>
+    <a href="/requests?range={{.Filter.Range}}"{{if eq .Page "requests"}} aria-current="page"{{end}}>HTTP requests</a>
+    <a href="/hooks"{{if eq .Page "hooks"}} aria-current="page"{{end}}>Hooks</a>
   </nav>
   {{if .Auth}}<form method="post" action="/logout" class="signout"><button type="submit">Sign out</button></form>{{end}}
 </header>
@@ -25,14 +27,54 @@
 </main>
 {{if ne .Page "login"}}
 <footer class="status">
-  <span>Watching {{.Status.Bridges}} Docker {{if eq .Status.Bridges 1}}bridge{{else}}bridges{{end}}.</span>
-  {{if .Status.AdGuardEnabled}}
-    <span>{{if .Status.LastPoll.IsZero}}AdGuard log not read yet{{else}}AdGuard log read {{ago .Status.LastPoll}}{{end}}{{if .Status.PollErrors}}, {{.Status.PollErrors}} failed reads since start{{end}}.</span>
-  {{else}}
-    <span>AdGuard matching is off: set REMORA_ADGUARD_URL to see which rule blocked a query.</span>
-  {{end}}
-  {{if .Status.Dropped}}<span class="warn">{{.Status.Dropped}} queries dropped because remora fell behind.</span>{{end}}
+  <span>Watching {{.Status.Watched}} containers through <code>{{.Status.Folder}}</code>; Docker reports {{.Status.Running}} running.</span>
+  <span>{{if .Status.LastWrite.IsZero}}Nothing written yet.{{else}}Last write {{ago .Status.LastWrite}}.{{end}}</span>
+  {{if .Status.RingbufFull}}<span class="warn">{{.Status.RingbufFull}} events lost because remora fell behind.</span>{{end}}
+  {{if .Status.WriteErrors}}<span class="warn">{{.Status.WriteErrors}} batches failed to save.</span>{{end}}
 </footer>
 {{end}}
 </body>
 </html>{{end}}
+
+{{define "filters"}}
+<form class="filters" method="get" action="{{if eq .Page "connections"}}/{{else}}/{{.Page}}{{end}}" data-autosubmit>
+  <label class="field">
+    <span>Container</span>
+    <select name="container">
+      <option value="">All containers</option>
+      {{range .Containers}}<option value="{{.}}"{{if eq . $.Filter.Container}} selected{{end}}>{{.}}</option>{{end}}
+    </select>
+  </label>
+  <label class="field grow">
+    <span>{{if eq .Page "dns"}}Name or answer contains{{else if eq .Page "requests"}}Host, path or IP contains{{else}}Name or IP contains{{end}}</span>
+    <input type="search" name="q" value="{{.Filter.Text}}" placeholder="e.g. github.com" autocomplete="off">
+  </label>
+  {{if eq .Page "connections"}}
+  <label class="field">
+    <span>Destination</span>
+    <select name="scope">
+      {{range scopeOpts}}<option value="{{.Value}}"{{if eq .Value $.Filter.Scope}} selected{{end}}>{{.Label}}</option>{{end}}
+    </select>
+  </label>
+  {{end}}
+  <fieldset class="seg">
+    <legend>Last</legend>
+    <div class="opts">
+    {{range rangeOpt}}<label><input type="radio" name="range" value="{{.}}"{{if eq . $.Filter.Range}} checked{{end}}><span>{{.}}</span></label>{{end}}</div>
+  </fieldset>
+  <label class="live"><input type="checkbox" name="live" value="1"{{if .Filter.Live}} checked{{end}}> Refresh every 10 s</label>
+  <button type="submit" class="apply">Filter</button>
+</form>
+{{end}}
+
+{{define "empty"}}
+<div class="empty">
+  {{if .Filter.Active}}
+    <p>Nothing matches these filters in the last {{.Filter.Range}}.</p>
+    <p><a href="{{if eq .Page "connections"}}/{{else}}/{{.Page}}{{end}}?range={{.Filter.Range}}">Clear filters</a></p>
+  {{else}}
+    <p>Nothing in the last {{.Filter.Range}} yet.</p>
+    <p>remora writes what it sees every 10 seconds. If this stays empty while containers are busy, open <a href="/hooks">Hooks</a> to check that events are arriving.</p>
+  {{end}}
+</div>
+{{end}}

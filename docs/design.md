@@ -1,154 +1,175 @@
-# remora design
+# remora design (v2)
 
-remora shows which Docker container made each DNS query on an Unraid server.
+remora audits where Docker containers connect. It covers Docker containers
+only: it never reads traffic from the host, and after startup it has no
+permission to.
 
-## Problem
+v1 (up to commit `b481473`) attributed DNS queries to containers by capturing
+packets on the Docker bridges and matching them against AdGuard Home's query
+log. v2 replaces all of that. The reasons are in "Why v2" at the end.
 
-AdGuard Home (an LXC at `10.0.1.2` on the Proxmox router box) and OPNsense
-(`10.0.1.1`) see every bridge-network container on the Unraid server as the
-host IP `10.0.1.10`. Docker NATs (MASQUERADE) container traffic, including the
-upstream queries Docker's embedded resolver (`127.0.0.11`) sends from each
-container's network namespace, so the container's identity is gone by the
-time a query reaches AdGuard.
+## Goals
 
-Constraints:
+- Show, per container, every destination it connects to: domains, IPs and
+  ports, including connections that skip the configured DNS (hard-coded IPs,
+  DoH, DoT).
+- Cover bridge-network and host-network containers, containers sharing
+  another container's network (gluetun members), and container-to-container
+  connections.
+- Under each domain, list the URLs used where they can be read (plain HTTP).
+- Never read host traffic, and hold no capability that could after startup.
+- Filters and charts in a web UI.
 
-- Containers do not get LAN IPs.
-- No changes to the Unraid host: no iptables rules or routes. One exception,
-  found in production and accepted: Docker's `"dns"` daemon setting (see
-  "Docker's DNS forwarding" below).
-- AdGuard's own config is not changed in v1.
+## Collection
 
-## Approach
+eBPF programs, written with `github.com/cilium/ebpf`. The `bpf2go` output is
+committed, so the image stays `FROM scratch` and builds without clang.
 
-remora runs as one container on Unraid in the host's network namespace. It
-captures DNS packets on the Docker bridges, where the source address is still
-the container's `172.x` IP, and maps that IP to a container through the Docker
-API at the moment of the query. It then reads AdGuard's query log API to add
-AdGuard's verdict (allowed/blocked, the rule and list) to each query.
+- Attached through links to Docker's cgroup folder only,
+  `/sys/fs/cgroup/docker` on Unraid, mounted read-only at `/docker-cgroup`.
+  The kernel runs them only for processes inside that folder, which holds
+  every container, host-network ones included. If remora dies, the kernel
+  removes the links.
+- remora refuses to start, or exits, when the mounted folder is not cgroup v2,
+  is the root of the cgroup tree, holds processes itself, or has a child that
+  isn't a container. That last check is what keeps a mount of
+  `system.slice` (systemd driver) or of the root from widening the scope.
 
-Rejected alternatives:
+| Hook | Gives |
+|---|---|
+| `cgroup/connect4`, `connect6` | every TCP connection and connected UDP socket: destination before NAT |
+| `cgroup/sendmsg4`, `sendmsg6` | unconnected UDP: destination, counted in the kernel per destination |
+| `cgroup_skb/egress` | DNS queries, TLS ClientHello hostname (SNI), HTTP request line and `Host` |
+| `cgroup_skb/ingress` | DNS replies, with error code and latency |
+| `cgroup/sock_release` | bytes and duration per connection (build step 2) |
 
-- Skip NAT for traffic to AdGuard plus a static route on the AdGuard LXC:
-  needs an iptables rule on the Unraid host.
-- A DNS forwarder that sends each container's queries to AdGuard over DoH
-  with an AdGuard ClientID: puts remora in the DNS path and needs `dns:` or
-  redirect rules for every container.
+- Every hook returns 1 ("allow") on every path. Tests cover non-DNS, IPv6,
+  truncated and buffer-full traffic.
+- The destination port saved at connect time is used for DNS, because Docker
+  rewrites `127.0.0.11:53` before the packet reaches the egress hook.
+- dockerd is outside `/docker`, so its forwarded copies of embedded-resolver
+  lookups are never seen. The container's own lookup to `127.0.0.11` is.
 
-## v1 behaviour
+### Permissions
 
-- Capture DNS (UDP and TCP port 53) on every Docker bridge (`docker0`,
-  `br-*`). Bridges created after startup are picked up without a restart.
-- Map source IP to container through the Docker API, recording the mapping in
-  effect at capture time so a reused IP never relabels old queries.
-- Container label: the `remora.name` container label if set, otherwise the
-  container name.
-- Read AdGuard's query log API and match entries to captured queries by
-  domain, query type and time.
-- AdGuard entries from `10.0.1.10` with no matching captured query are
-  labelled `unraid-host` (the Unraid OS itself or host-network containers).
-- AdGuard entries whose client IP equals a container's IP get that container's
-  name (covers macvlan containers; none run on the `bond0` macvlan network
-  today).
-- Store queries in SQLite in remora's appdata folder. Prune entries older
-  than 30 days (configurable).
-- Web UI: query log filterable by container, domain, result (allowed,
-  blocked, errored, or one error kind: NXDOMAIN, SERVFAIL, REFUSED, no answer)
-  and AdGuard match (matched, waiting, not in AdGuard, AdGuard only);
-  per-container top domains and query counts. Blocked wins over errored.
-- A captured query AdGuard hasn't matched yet shows "waiting for AdGuard"
-  until the correlator's deadline (`Hold + 2 × poll + overlap`, 45 s by
-  default), then "not in AdGuard". Queries sent to a server other than
-  AdGuard's address show "sent to <server>".
+- Starts as root with `BPF NET_ADMIN SETUID SETGID CHOWN`, attaches the hooks,
+  chowns `/data`, then drops to `PUID`/`PGID` with zero capabilities (checked
+  in `/proc/self/status`).
+- Runs on a normal bridge network with port 8053 published. No `NET_RAW`, no
+  host networking, no `pid: host`, no `PERFMON` or `SYS_ADMIN`. With only
+  Docker's cgroup folder mounted and only its own network interface visible,
+  Docker's folder is the only place the startup capabilities can attach to.
+- Docker through a socket proxy allowing `CONTAINERS NETWORKS EVENTS INFO`.
+  The plain socket mount stays as a fallback; it gives full control of Docker
+  even when mounted `:ro`.
 
-## Docker's DNS forwarding
+## Naming and flags
 
-Found after the first Unraid deployment captured nothing (2026-12-17).
-Docker 29's embedded resolver forwards in one of two ways, shown in each
-container's `/etc/resolv.conf` comment:
+- Destination name, best first: TLS hostname (SNI), HTTP `Host` header, then
+  that container's own DNS answers containing the IP.
+- Owner and country of every external IP: MaxMind GeoLite2 ASN and Country,
+  downloaded by remora once an account ID and license key are entered on the
+  settings page. Checked twice a week; old copies deleted once replaced
+  (MaxMind's EULA requires destroying old copies within 30 days of an
+  update). The footer shows MaxMind's credit line while the data is in use.
+  Each IP also links to bgp.he.net, opened only when clicked. remora never
+  does reverse DNS or sends IPs to any lookup service.
+- Flags:
+  - connected without a DNS lookup first (the IP was in none of that
+    container's DNS answers)
+  - DoH or DoT (port 853, or a known DoH hostname or IP)
+  - DNS to a server other than Docker's resolver
+  - no name at all
+  - new destination: the first time this container contacted this domain or IP
+- Container-to-container connections: both ends named from Docker's network
+  info and published ports. Internal/external filter, external by default.
+- Same-container localhost traffic: a settings toggle, off by default. Off
+  means it is not recorded at all.
+- Shared-network groups: containers using `network_mode: container:X` shown
+  under X.
+- Containers outside the mounted folder are listed as "not watched", found by
+  comparing Docker's container list with the cgroup folders.
 
-- `ExtServers: [host(10.0.1.2)]`: the upstream was inherited from the host's
-  `/etc/resolv.conf`. dockerd sends the query from the host's network
-  namespace, so it leaves `bond0` as `10.0.1.10` without crossing a bridge.
-- `ExtServers: [10.0.1.2]`: the upstream came from `daemon.json` `"dns"` or a
-  container's `dns:`. dockerd sends from the container's namespace, across
-  the bridge, with the container's address.
+## URLs
 
-The first spike used `--dns`, so it only tested the second path. Fix chosen:
-`"dns": ["10.0.1.2"]` in `daemon.json`. Rejected: per-container `dns:`
-(too many containers), capturing inside every container's namespace (needs
-`SYS_ADMIN` and the netns mounts), eBPF, and sidecars joined with
-`--net container:` (needs Docker API write access).
+- Plain HTTP: method, host and path. Query values masked (`?apikey=***`),
+  `user:pass@` stripped. Headers and bodies never stored.
+- HTTPS: hostname, port, IP, connection count and bytes. The path is
+  encrypted before it leaves the app.
 
-Networks with `internal: true` can't resolve outside names in any setup
-(Docker 26+, the CVE-2024-29018 fix), so the change doesn't affect them.
+## Storage
 
-## Release 2 (planned): host-network containers
+- SQLite in `/data`, a new database file (`remora2.db`); the v1 `remora.db`
+  is left alone.
+- History keyed by container name (or the `remora.name` label), so containers
+  recreated by updates keep their history.
+- Raw connection log kept 7 days, hourly summaries 90 days.
+- Size cap, 2048 MB by default: past it, the oldest raw rows go first, then
+  the oldest summaries, and the UI shows a notice.
 
-Queries from host-network containers leave the host's own namespace with the
-host's address, so the packet can't name the container. Plan: capture
-outgoing port 53 packets on the uplink, ask the kernel which socket sent each
-one (sock_diag, `INET_DIAG_CGROUP_ID`), and map the cgroup to a container ID
-through a read-only mount of the host's `/sys/fs/cgroup`. Sockets found in a
-non-container cgroup are `unraid-host`; sockets already closed are
-`host-unknown`. Uplink copies of bridge queries (after NAT) must be skipped.
-Needs cgroup v2 on Unraid, which is not yet confirmed. See
-`spike-results.md`.
+## UI
+
+- Overview: connections over time per container, new destinations in the last
+  24 h, flagged connections.
+- Container page: domains, each expanding into its URLs or its IPs and ports;
+  a DNS tab.
+- Connection log: filters for container, compose project, domain, flag,
+  internal/external, port and time range.
+- Settings page (stored in the database): localhost toggle, retention, size
+  cap, MaxMind account ID and key (write-only after saving), MaxMind updates.
+- Hook stats: each hook's run count and time per run
+  (`kernel.bpf_stats_enabled=1` needed for the timings).
+- Charts with uPlot, served from the image. Login unchanged.
+- Environment variables only for what's needed before the UI exists: listen
+  address, login, data folder, `DOCKER_HOST`, `PUID`/`PGID`, `TZ`,
+  `REMORA_CGROUP_DIR`.
 
 ## Deployment
 
-- Go binary in a Docker image, published as a public image on `ghcr.io` from a
-  public GitHub repo by GitHub Actions. Deployed with a compose file.
-- `network_mode: host` (required: the bridges exist only in the host's network
-  namespace).
-- Privileges (from the spike, see `spike-results.md`): starts as root with
-  `NET_RAW`, `SETUID`, `SETGID` and `CHOWN`, opens the capture socket, chowns
-  its data folder, joins the Docker
-  socket's group when the socket is mounted, then drops to `PUID`/`PGID` and
-  holds no capabilities. `TZ` sets log and UI timestamps.
-- Docker access through `DOCKER_HOST` (for example a socket proxy that allows
-  only containers, networks and events), falling back to a
-  `/var/run/docker.sock` mount. Mounting the socket `:ro` makes the file
-  read-only, not the API: anything that can reach the socket controls Docker.
-  The socket proxy is the recommended setup for that reason.
-- The non-root alternative (compose `user:` plus a file capability on the
-  binary) was considered and rejected: it needs a pre-created, pre-chowned
-  appdata folder and breaks under `no-new-privileges`. The open capture
-  socket keeps the same read/inject power in both models, so neither is
-  meaningfully safer once running.
-- Web UI listens on `:8053` by default; `REMORA_LISTEN` overrides it.
-- Login: one user from `REMORA_USERNAME` and `REMORA_PASSWORD` (or
-  `REMORA_PASSWORD_FILE`), 30-day session cookie. On by default;
-  `REMORA_AUTH=none` disables it for use behind forward auth (for example
-  Pocket ID through Traefik). remora refuses to start when login is on and no
-  password is set.
-- Ship a Traefik file-provider snippet for `remora.lan.example.com`,
-  since Traefik labels on a host-network container don't route the usual way.
-- AdGuard URL and credentials come from environment variables. AdGuard has no
-  read-only accounts, so remora's account can change AdGuard settings even
-  though remora only reads.
+- Compose file with a socket proxy, `mem_limit: 256m`, and the cgroup mount.
+- A test compose setup in the repo (`deploy/test/`).
 
-## Known blind spots (v1)
+## Build order
 
-- Containers using gluetun's network: gluetun resolves DNS itself through the
-  VPN tunnel, so their queries never reach a Docker bridge or AdGuard.
-- Lookups Docker's embedded resolver answers locally (container-to-container
-  names): these never leave the container.
-- DoH/DoT from containers: encrypted, and bypasses port 53.
+1. Collection, a plain connection log and the hook stats page. Desktop tests
+   use throwaway containers started with `--cgroup-parent remoratest.slice`
+   and a throwaway DNS server; then one hour on Unraid with
+   `kernel.bpf_stats_enabled=1`.
+2. Naming, flags, bytes per connection, hourly summaries, the size cap, the
+   settings page and MaxMind.
+3. Overview and container pages, charts.
+
+## Known limits
+
+- Encrypted ClientHello hides the hostname.
+- QUIC (HTTP/3) shows only as an IP and its owner.
+- DNS over TCP isn't parsed; the UDP attempt before it is.
+- IPv6 packets with extension headers are skipped by the egress parser.
+- Containers with a custom `cgroup_parent`, and hosts using the systemd cgroup
+  driver, aren't watched.
 
 ## Later
 
-- Prometheus `/metrics` for Grafana.
-- Lookups answered inside Docker.
-- Optionally register macvlan containers as named clients in AdGuard.
-- DoH/DoT detection, and router-side blocking instructions.
-- Attribute all traffic in OPNsense, not only DNS.
-- Forgejo repo, Forgejo Actions and registry.
+- Full HTTPS URLs through hooks in apps' TLS libraries, as an opt-in feature.
+  Needs `pid: host`, `SYS_PTRACE` and `PERFMON` for as long as remora runs,
+  and sees secrets.
+- GeoLite2 City, for a map or per-city view.
+- Incoming connections from the LAN to containers.
+- Live tail, and notifications (ntfy, webhook) on new destinations.
+- QUIC hostnames (decrypting the Initial packet in userspace).
+- An optional "would AdGuard block this?" column.
+- A nicer UI.
+- systemd cgroup driver support.
+- Prometheus `/metrics`.
 
-## Order of work
+## Why v2
 
-1. This document.
-2. Spike on the desktop's Docker with throwaway containers and a throwaway
-   AdGuard Home v1.0.2: prove non-root capture on the bridges, IP to container
-   mapping, and matching against AdGuard's query log.
-3. Build v1, push to GitHub, publish the image.
+- AdGuard only ever saw DNS. Hard-coded IPs, DoH and DoT were invisible, and
+  so was everything after the lookup.
+- On Unraid, Docker forwards embedded-resolver lookups from the host's network
+  namespace unless `daemon.json` sets `"dns"`, so bridge capture needed a host
+  change that Unraid doesn't keep across reboots.
+- Host-network containers couldn't be told apart from the host. The
+  `sock_diag` workaround missed 4–57% of lookups in bursts.
+- Packet capture needed the host's network and saw host DNS before discarding
+  it. The cgroup hooks never run for host processes at all.

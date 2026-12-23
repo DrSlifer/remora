@@ -1,164 +1,128 @@
 # remora
 
-remora shows which Docker container made each DNS query.
+remora records where your Docker containers connect: which hosts, IPs and
+ports each container talks to, the DNS lookups it makes, and the plain-HTTP
+requests it sends. It covers bridge-network containers, host-network
+containers, and containers that share another container's network (such as
+apps behind a VPN container).
 
-AdGuard Home, Pi-hole and your router see every container on a Docker host as
-the host's own IP, because Docker NATs container traffic on the way out.
-remora runs on the Docker host, watches DNS on the Docker bridges before NAT
-rewrites the source address, and labels each query with the container that
-sent it. If you run AdGuard Home, remora also reads its query log, so you can
-see which filter rule blocked each query.
+It watches Docker containers only. It never sees traffic from the host
+itself, and after startup it holds no permission that could.
 
-It sits outside the DNS path and adds no iptables rules or routes. If remora
-stops, DNS keeps working. It needs one Docker daemon setting, described under
-Install.
+> **Status:** v2, first build. The connection log, DNS log, HTTP request log
+> and hook stats work. Coming next (see [`docs/design.md`](docs/design.md)):
+> flags for suspicious connections, IP owner names from MaxMind, hourly
+> summaries, a size cap, a settings page, and per-container pages with charts.
 
 ## How it works
 
-- One packet socket in the host's network namespace sees every Docker bridge,
-  including bridges created later. A kernel filter passes only port 53.
-- A query counts when the host receives it on a bridge interface, where its
-  source is still the container's address. The Docker API maps that address
-  to a container at the moment of the query, so a reused IP never relabels
-  old queries.
-- AdGuard Home's query log is polled and each entry from this host is matched
-  to a captured query by name, type and time. The clock offset between the two
-  machines is learned from matches.
-- AdGuard entries from this host that match no captured query are labelled
-  `unraid-host`: the host OS itself, or containers using `network_mode: host`.
-- Queries are stored in SQLite in `/data` and pruned after 30 days.
+remora attaches small eBPF programs to Docker's cgroup folder
+(`/sys/fs/cgroup/docker`), which holds every container's processes and
+nothing else. The kernel runs them only for those processes:
+
+- **Connections:** every TCP connection and UDP destination, with the address
+  the app asked for, before Docker's NAT rewrites it. This catches
+  connections that skip DNS: hard-coded IPs, DNS over HTTPS, DNS over TLS.
+- **Names:** the hostname an app sends when it starts TLS (SNI), the `Host`
+  header of plain HTTP requests, and the container's own DNS answers. A
+  connection to another container is named after that container.
+- **DNS:** queries and replies, including lookups through Docker's resolver at
+  `127.0.0.11`, with the result and how long it took.
+- **HTTP requests:** method, host and path of plain-HTTP requests. Query
+  values are replaced with `***` before saving, because API keys travel
+  there. Headers and bodies are never stored. HTTPS paths are encrypted, so
+  HTTPS shows up by hostname only.
+
+The programs never change or drop traffic. They're attached through BPF links,
+so if remora stops for any reason, the kernel removes them.
+
+Entries are stored in SQLite in `/data` (`remora2.db`) and kept for 7 days.
 
 ## Install
-
-### First: give Docker an explicit DNS server
-
-Set Docker's default DNS server to your resolver, then restart Docker:
-
-```json
-{ "dns": ["192.168.1.2"] }
-```
-
-in `/etc/docker/daemon.json`, or the equivalent `--dns 192.168.1.2` dockerd
-flag. Without it remora sees no queries from containers on user-defined
-networks.
-
-Why: Docker's embedded resolver (`127.0.0.11`) forwards a container's queries
-in one of two ways. When the upstream server is inherited from the host's
-`/etc/resolv.conf`, `docker exec <container> cat /etc/resolv.conf` shows
-`ExtServers: [host(192.168.1.2)]`, and dockerd sends the query from the
-host's own network namespace. It never crosses a Docker bridge, so remora
-can't see which container asked. When the server comes from `daemon.json`
-(or a container's own `dns:` setting) it shows as `ExtServers:
-[192.168.1.2]`, and dockerd sends the query from inside the container's
-namespace, across the bridge, where remora sees the container's address.
-After restarting Docker, check a container's `/etc/resolv.conf`: it should
-show `ExtServers: [192.168.1.2]`.
-
-On Unraid the root filesystem lives in RAM, so an edit to
-`/etc/docker/daemon.json` is lost at reboot unless something re-applies it.
-
-Networks created with `internal: true` are unaffected: Docker won't resolve
-outside names for them in either setup.
-
-### The container
 
 See [`deploy/compose.yaml`](deploy/compose.yaml). The parts that matter:
 
 ```yaml
-network_mode: host
 cap_drop: [ALL]
-cap_add: [NET_RAW, SETUID, SETGID, CHOWN]
+cap_add: [BPF, NET_ADMIN, SETUID, SETGID, CHOWN]
 security_opt: [no-new-privileges:true]
+volumes:
+  - /sys/fs/cgroup/docker:/docker-cgroup:ro
 ```
 
-remora starts as root only to open its capture socket and chown `/data`. It
-then switches to `PUID`/`PGID` and holds no capabilities. Don't set `user:`
-on the service; remora refuses to start without root.
+remora starts as root with those capabilities, attaches its programs to the
+mounted folder, chowns `/data`, then switches to `PUID`/`PGID` and holds no
+capabilities at all. Don't set `user:` on the service.
 
-For AdGuard Home, create a separate user for remora. AdGuard has no read-only
-accounts, so that user can change AdGuard's settings, though remora only
-reads the query log and filter list names.
+Requirements:
 
-The UI listens on port 8053 on every host interface. To put it behind
-Traefik, use [`deploy/traefik-remora.yml`](deploy/traefik-remora.yml): labels
-don't route the usual way for a host-network container.
+- cgroup v2 (`stat -fc %T /sys/fs/cgroup` prints `cgroup2fs`).
+- Docker's `cgroupfs` cgroup driver, which puts containers under
+  `/sys/fs/cgroup/docker`. Unraid uses it. Hosts with systemd usually use the
+  `systemd` driver, which puts containers next to host services in
+  `system.slice`; remora refuses to watch that folder.
+- Linux 6.6 or newer is a safe floor (remora is tested on 6.18 and 7.3).
 
-## Settings
+Mount only Docker's folder, never `/sys/fs/cgroup` itself. remora checks the
+mount before attaching and every 30 seconds after: if the folder is the root
+of the cgroup tree, holds processes of its own, or contains anything other
+than containers, remora refuses to start or exits.
+
+remora runs on an ordinary bridge network; publish port 8053 or put it behind
+your reverse proxy with the usual labels.
+
+### Docker access
+
+remora reads container names, labels and network addresses from the Docker
+API. Prefer a socket proxy that allows only `CONTAINERS`, `NETWORKS`, `EVENTS`
+and `INFO`, and set `DOCKER_HOST` to it. Mounting `/var/run/docker.sock`
+works too, but the socket gives full control of Docker even when mounted
+`:ro`.
+
+### Settings
 
 | Variable | Default | Meaning |
-| --- | --- | --- |
-| `PUID`, `PGID` | `99`, `100` | User and group remora runs as after startup. |
-| `TZ` | UTC | Time zone for the UI and logs. |
-| `REMORA_LISTEN` | `:8053` | Web UI address. |
-| `REMORA_AUTH` | `login` | `none` turns the login off, for use behind forward auth. |
-| `REMORA_USERNAME` | `admin` | Login username. |
-| `REMORA_PASSWORD` / `REMORA_PASSWORD_FILE` | | Login password. Required while `REMORA_AUTH=login`. |
-| `REMORA_DATA_DIR` | `/data` | Where `remora.db` lives. |
-| `REMORA_RETENTION_DAYS` | `30` | Queries older than this are deleted. |
-| `DOCKER_HOST` | `unix:///var/run/docker.sock` | Docker API. A socket proxy needs CONTAINERS, NETWORKS and EVENTS. |
-| `REMORA_ADGUARD_URL` | | AdGuard Home web UI address including its port, e.g. `http://192.168.1.2:3000`. Leave unset to skip AdGuard. |
-| `REMORA_ADGUARD_USERNAME` / `REMORA_ADGUARD_PASSWORD` (`_FILE`) | | AdGuard Home login. |
-| `REMORA_ADGUARD_POLL` | `10s` | How often to read AdGuard's query log. |
-| `REMORA_HOST_IPS` | auto | Addresses AdGuard sees for this host, comma separated. Auto-detect uses every non-Docker interface address. |
-| `REMORA_MATCH_WINDOW` | `2s` | Largest time difference for matching a query to an AdGuard entry, after clock offset. |
+|---|---|---|
+| `PUID`, `PGID` | `99`, `100` | user and group remora runs as after startup |
+| `TZ` | UTC | time zone for logs |
+| `REMORA_LISTEN` | `:8053` | web UI address |
+| `REMORA_USERNAME` | `admin` | login name |
+| `REMORA_PASSWORD` / `REMORA_PASSWORD_FILE` | (required) | login password |
+| `REMORA_AUTH` | `login` | `none` turns the login off, for use behind forward auth |
+| `REMORA_DATA_DIR` | `/data` | database folder |
+| `REMORA_CGROUP_DIR` | `/docker-cgroup` | where Docker's cgroup folder is mounted |
+| `DOCKER_HOST` | `unix:///var/run/docker.sock` | Docker API, e.g. `tcp://socket-proxy:2375` |
 
-## Reading the query log
+The label `remora.name` on a container overrides the name remora shows.
 
-The Result column shows `allowed`, `blocked`, the DNS error code (for example
-`NXDOMAIN` or `SERVFAIL`), or `no answer` when nothing came back within 5
-seconds. Blocked wins: a query AdGuard blocks with NXDOMAIN shows as blocked.
-Hover the result to see AdGuard's reason in plain words.
+## Reading the logs
 
-Under the result, when AdGuard is configured:
+**Connections** groups identical connections from the last few seconds into
+one row with a count. The default view shows traffic leaving Docker (internet
+and LAN); the Destination filter shows connections to other containers, to
+the Docker host, to Docker's DNS, or everything.
 
-- **waiting for AdGuard**: remora captured the query but hasn't found it in
-  AdGuard's log yet. It reads the log every `REMORA_ADGUARD_POLL` and keeps
-  looking for about 45 seconds with the default settings.
-- **not in AdGuard**: remora stopped looking and never found it. Usually the
-  query went to a different server.
-- **AdGuard only**: in AdGuard's log from this host, but not captured on a
-  bridge (the host itself or a host-network container).
-- **sent to 1.1.1.1**: the query went to a server other than the one in
-  `REMORA_ADGUARD_URL`.
+A destination without a name means the app connected without a DNS lookup
+remora saw and sent no hostname. Those are worth a look.
 
-## What remora can't see
-
-- **Containers behind a VPN container** (for example `network_mode: service:gluetun`).
-  gluetun resolves DNS itself through the tunnel, so those queries never reach
-  a Docker bridge or AdGuard.
-- **Lookups Docker answers itself.** Container-to-container names are answered
-  by Docker's embedded resolver and never leave the container.
-- **DNS over HTTPS or TLS** from an app straight to an outside resolver.
-- **DNS over TCP split across packets.** Single-segment TCP messages are
-  captured; reassembly is not implemented.
+**Hooks** shows how often each kernel program ran and how long it took. The
+timings need `kernel.bpf_stats_enabled=1` on the host; switch it on for a
+while with `sysctl -w kernel.bpf_stats_enabled=1` and off with `=0`.
 
 ## API
 
-`GET /api/queries` returns the query log as JSON, newest first. Parameters:
-
-| Parameter | Values |
-| --- | --- |
-| `container` | a label, as shown in the Container column |
-| `domain` | substring of the name |
-| `status` | `allowed`, `blocked`, `errored`, `nxdomain`, `servfail`, `refused`, `noanswer` |
-| `adguard` | `matched`, `waiting`, `missing`, `only` |
-| `range` | `1h`, `24h` (default), `7d`, `30d` |
-| `before` | a record ID, for paging |
-| `limit` | up to 1000 |
-
-Each record has `adguard_matched` (true when AdGuard's log has the query),
-`adguard_status` (`matched`, `waiting`, `not_in_adguard` or `adguard_only`;
-absent without AdGuard), AdGuard's raw `adguard_reason` and
-`adguard_reason_text` in plain words.
-
-`GET /healthz` needs no login.
+`GET /api/connections`, `/api/dns` and `/api/requests` return JSON, newest
+first. They take the same parameters as the pages: `container`, `q` (text
+search), `scope` (connections only: `external`, `lan`, `internal`, `host`,
+`docker-dns`, `localhost`, `all`), `range` (`1h`, `24h`, `7d`), `before` (an
+ID, for paging) and `limit` (up to 1000).
 
 ## Development
 
-```sh
-go test ./...
-docker build -t remora .
-```
+The compiled eBPF program is committed (`internal/probe/remora_bpfel.o`), so
+`go build` needs no clang. After editing `internal/probe/remora.bpf.c`, run
+`go generate ./internal/probe` (needs clang and libbpf headers).
 
-Tested against Docker 29 and AdGuard Home v1.0.2. Design notes are in
-[`docs/`](docs).
+[`deploy/test/compose.yaml`](deploy/test/compose.yaml) is a self-contained
+test bed: a fake DNS/HTTP/HTTPS server and clients on bridge, host and shared
+networks. Nothing in it contacts the internet or your LAN.

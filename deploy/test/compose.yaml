@@ -1,0 +1,89 @@
+# Test bed for remora on a desktop whose Docker uses the systemd cgroup
+# driver. Nothing here contacts the internet or your LAN: every name
+# resolves to the testbed container.
+#
+#   docker compose -f deploy/test/compose.yaml up -d --build
+#   docker compose -f deploy/test/compose.yaml run --rm bridge-client
+#   docker compose -f deploy/test/compose.yaml run --rm hostnet-client
+#   docker compose -f deploy/test/compose.yaml run --rm member-client
+#   open http://localhost:18053 (admin / test)
+#   docker compose -f deploy/test/compose.yaml down
+#
+# The clients run under cgroup_parent remoratest.slice, and remora watches
+# only that folder, so your other containers and the host stay out of it.
+# Start the "anchor" first: systemd creates the slice folder when its first
+# container starts.
+name: remoratest
+
+services:
+  anchor:
+    image: alpine:3
+    command: ["sleep", "infinity"]
+    cgroup_parent: remoratest.slice
+    networks: [testnet]
+
+  testbed:
+    build: { context: ../.., dockerfile: deploy/test/Dockerfile.testbed }
+    networks:
+      testnet: { ipv4_address: 172.31.250.250 }
+
+  remora:
+    build: ../..
+    depends_on: [anchor]
+    ports: ["18053:8053"]
+    cap_drop: [ALL]
+    cap_add: [BPF, NET_ADMIN, SETUID, SETGID, CHOWN]
+    security_opt: ["no-new-privileges:true"]
+    environment:
+      PUID: "99"
+      PGID: "100"
+      REMORA_PASSWORD: "test"
+    volumes:
+      - remora-data:/data
+      - /sys/fs/cgroup/remoratest.slice:/docker-cgroup:ro
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+    networks: [testnet]
+
+  bridge-client:
+    image: python:3-alpine
+    profiles: [clients]
+    cgroup_parent: remoratest.slice
+    dns: [172.31.250.250]
+    networks: [testnet]
+    volumes: ["./client.py:/c.py:ro"]
+    command: >-
+      python /c.py lookup api.example-test.lan lookup nx.missing.lan
+      http http://plain.example-test.lan/path?apikey=SECRET
+      https secure.example-test.lan 172.31.250.250
+      tcp 172.31.250.250 8081 udpspray 172.31.250.250 200
+      https direct-ip-no-dns.example-test.lan 172.31.250.250
+
+  hostnet-client:
+    image: python:3-alpine
+    profiles: [clients]
+    cgroup_parent: remoratest.slice
+    network_mode: host
+    volumes: ["./client.py:/c.py:ro"]
+    command: python /c.py rawdns 172.31.250.250 hostnet.example-test.lan http http://172.31.250.250/hostnet
+
+  vpn:
+    image: alpine:3
+    command: ["sleep", "infinity"]
+    cgroup_parent: remoratest.slice
+    networks: [testnet]
+
+  member-client:
+    image: python:3-alpine
+    profiles: [clients]
+    cgroup_parent: remoratest.slice
+    network_mode: "service:vpn"
+    volumes: ["./client.py:/c.py:ro"]
+    command: python /c.py rawdns 172.31.250.250 member.example-test.lan https member-tls.example-test.lan 172.31.250.250
+
+networks:
+  testnet:
+    ipam:
+      config: [{ subnet: 172.31.250.0/24, ip_range: 172.31.250.0/25 }]
+
+volumes:
+  remora-data:

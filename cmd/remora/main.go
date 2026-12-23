@@ -1,4 +1,4 @@
-// Command remora shows which Docker container made each DNS query.
+// Command remora records where Docker containers connect.
 package main
 
 import (
@@ -8,27 +8,28 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
-	"net/netip"
-	"net/url"
 	"os"
 	"os/signal"
-	"strings"
 	"sync"
 	"syscall"
 	"time"
 	_ "time/tzdata" // TZ works in the scratch image
 
-	"github.com/DrSlifer/remora/internal/adguard"
-	"github.com/DrSlifer/remora/internal/capture"
+	"github.com/DrSlifer/remora/internal/cgroups"
+	"github.com/DrSlifer/remora/internal/collect"
 	"github.com/DrSlifer/remora/internal/config"
-	"github.com/DrSlifer/remora/internal/correlate"
 	"github.com/DrSlifer/remora/internal/docker"
 	"github.com/DrSlifer/remora/internal/privdrop"
+	"github.com/DrSlifer/remora/internal/probe"
 	"github.com/DrSlifer/remora/internal/store"
 	"github.com/DrSlifer/remora/internal/web"
 )
 
 var version = "dev"
+
+// retention is how long raw log entries are kept. It moves to the settings
+// page in build step 2.
+const retention = 7 * 24 * time.Hour
 
 func main() {
 	if len(os.Args) > 1 && os.Args[1] == "healthcheck" {
@@ -73,13 +74,19 @@ func run(log *slog.Logger) error {
 	}
 	log.Info("starting remora", "version", version)
 
-	// Root-only steps first: open the capture socket and prepare the data
-	// directory. Then drop to PUID/PGID for good.
-	sock, err := capture.Open()
+	// Refuse any folder that could hold host processes before attaching.
+	if err := cgroups.Check(cfg.CgroupDir); err != nil {
+		return err
+	}
+
+	// Root-only steps: attach the hooks and prepare the data folder. Then
+	// drop to PUID/PGID for good.
+	p, err := probe.Open(cfg.CgroupDir)
 	if err != nil {
 		return err
 	}
-	defer sock.Close()
+	defer p.Close()
+	log.Info("hooks attached", "folder", cfg.CgroupDir)
 	if err := privdrop.PrepareDir(cfg.DataDir, cfg.PUID, cfg.PGID); err != nil {
 		return err
 	}
@@ -105,33 +112,19 @@ func run(log *slog.Logger) error {
 	if err != nil {
 		return err
 	}
+	if info, err := dc.Info(ctx); err != nil {
+		log.Warn("can't read Docker's /info (a socket proxy needs INFO=1); continuing", "err", err)
+	} else {
+		log.Info("docker", "version", info.ServerVersion, "cgroup_driver", info.CgroupDriver, "cgroup_version", info.CgroupVersion)
+	}
 	index := docker.NewIndex(dc, log)
 	if err := index.Sync(ctx); err != nil {
 		return fmt.Errorf("can't read containers from Docker at %s: %w", cfg.DockerHost, err)
 	}
 
-	hostIPs := newHostIPs(cfg.HostIPs, index)
-	log.Info("host addresses AdGuard may see for this server", "ips", hostIPs.String())
-
-	var ag *adguard.Client
-	if cfg.AdGuardURL != "" {
-		ag = adguard.New(cfg.AdGuardURL, cfg.AdGuardUsername, cfg.AdGuardPassword)
-		if v, err := ag.Version(ctx); err != nil {
-			log.Warn("AdGuard Home not reachable yet; will keep trying", "err", err)
-		} else {
-			log.Info("connected to AdGuard Home", "url", cfg.AdGuardURL, "version", v)
-		}
-	}
-
-	corrCfg := correlate.Config{
-		Store: db, Owners: index, HostIPs: hostIPs.Get, Log: log,
-		PollInterval: cfg.AdGuardPoll, Window: cfg.MatchWindow,
-		Hold: trackerTimeout + cfg.MatchWindow + 3*time.Second,
-	}
-	if ag != nil {
-		corrCfg.AdGuard = ag
-	}
-	corr := correlate.New(corrCfg)
+	resolver := cgroups.NewResolver(cfg.CgroupDir)
+	resolver.Scan()
+	col := &collect.Collector{Cgroups: resolver, Docker: index, Sink: db, Log: log}
 
 	secret, err := db.GetMeta(ctx, "session_secret")
 	if err != nil {
@@ -147,26 +140,24 @@ func run(log *slog.Logger) error {
 	if cfg.AuthEnabled {
 		auth = &web.Auth{Username: cfg.Username, Password: cfg.Password, Secret: []byte(secret)}
 	} else {
-		log.Warn("login is disabled (REMORA_AUTH=none); anyone who can reach the UI can read the query log")
+		log.Warn("login is disabled (REMORA_AUTH=none); anyone who can reach the UI can read the connection log")
 	}
 
-	var adguardIPs []string
-	if cfg.AdGuardURL != "" {
-		adguardIPs = resolveHost(ctx, cfg.AdGuardURL, log)
-	}
-
-	var capStats capture.Stats
 	status := func() web.Status {
 		s := web.Status{
-			AdGuardEnabled: ag != nil,
-			AdGuardIPs:     adguardIPs,
-			MatchDeadline:  corr.MatchDeadline(),
-			PollErrors:     corr.Stats.PollErrors.Load(),
-			Dropped:        corr.Stats.Dropped.Load(),
-			Bridges:        index.BridgeCount(),
+			Folder:       cfg.CgroupDir,
+			Running:      index.Running(),
+			Watched:      len(resolver.Present()),
+			RingbufFull:  p.RingbufFull(),
+			Unattributed: col.Stats.Unattributed.Load(),
+			WriteErrors:  col.Stats.WriteErrors.Load(),
+			Hooks:        p.Stats(),
 		}
-		if t := corr.Stats.LastPoll.Load(); t > 0 {
-			s.LastPoll = time.Unix(0, t)
+		for k := probe.Connect; k <= probe.HTTP; k++ {
+			s.Events = append(s.Events, web.EventCount{Kind: k.String(), Count: col.Stats.Events[k].Load()})
+		}
+		if t := col.Stats.LastWrite.Load(); t > 0 {
+			s.LastWrite = time.Unix(0, t)
 		}
 		return s
 	}
@@ -176,22 +167,21 @@ func run(log *slog.Logger) error {
 		ReadHeaderTimeout: 10 * time.Second,
 	}
 
+	events := make(chan probe.Event, 8192)
 	var wg sync.WaitGroup
-	tracker := capture.NewTracker(trackerTimeout, corr.Add)
-	wg.Go(func() { index.Run(ctx) })
-	wg.Go(func() { hostIPs.Run(ctx) })
-	wg.Go(func() { capture.Run(ctx, sock, index, tracker, &capStats, log) })
-	wg.Go(func() { corr.Run(ctx) })
-	wg.Go(func() { prune(ctx, db, cfg.Retention, log) })
-	wg.Go(func() { logStats(ctx, &capStats, &corr.Stats, log) })
+	wg.Go(func() { index.Run(ctx, resolver.Scan) })
+	wg.Go(func() { col.Run(ctx, events) })
+	wg.Go(func() { prune(ctx, db, log) })
+	go read(p, events, log)
 
-	errc := make(chan error, 1)
+	errc := make(chan error, 2)
 	go func() {
 		log.Info("web UI listening", "addr", cfg.Listen)
 		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			errc <- err
 		}
 	}()
+	go func() { errc <- watchScope(ctx, cfg.CgroupDir) }()
 
 	select {
 	case <-ctx.Done():
@@ -206,10 +196,41 @@ func run(log *slog.Logger) error {
 	return err
 }
 
-// trackerTimeout is how long a query waits for its response.
-const trackerTimeout = 5 * time.Second
+// read moves kernel events to the collector. If the collector falls behind
+// and the channel fills, the kernel's ring buffer fills next and the kernel
+// counts what it drops.
+func read(p *probe.Probe, events chan<- probe.Event, log *slog.Logger) {
+	for {
+		ev, err := p.Read()
+		if err != nil {
+			if !errors.Is(err, probe.ErrClosed) {
+				log.Error("reading kernel events failed", "err", err)
+			}
+			return
+		}
+		events <- ev
+	}
+}
 
-func prune(ctx context.Context, db *store.Store, retention time.Duration, log *slog.Logger) {
+// watchScope rechecks the attach folder every 30 seconds. If anything that
+// isn't a container appears in it, remora exits, and the kernel detaches the
+// hooks with it.
+func watchScope(ctx context.Context, dir string) error {
+	t := time.NewTicker(30 * time.Second)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return nil
+		case <-t.C:
+			if err := cgroups.Check(dir); err != nil {
+				return fmt.Errorf("stopping because the watched folder changed: %w", err)
+			}
+		}
+	}
+}
+
+func prune(ctx context.Context, db *store.Store, log *slog.Logger) {
 	t := time.NewTicker(time.Hour)
 	defer t.Stop()
 	for {
@@ -217,7 +238,7 @@ func prune(ctx context.Context, db *store.Store, retention time.Duration, log *s
 		if err != nil && ctx.Err() == nil {
 			log.Warn("prune failed", "err", err)
 		} else if n > 0 {
-			log.Info("pruned old queries", "deleted", n)
+			log.Info("pruned old entries", "deleted", n)
 		}
 		select {
 		case <-ctx.Done():
@@ -225,114 +246,4 @@ func prune(ctx context.Context, db *store.Store, retention time.Duration, log *s
 		case <-t.C:
 		}
 	}
-}
-
-func logStats(ctx context.Context, cs *capture.Stats, ks *correlate.Stats, log *slog.Logger) {
-	t := time.NewTicker(15 * time.Minute)
-	defer t.Stop()
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case <-t.C:
-			log.Info("stats",
-				"queries_captured", ks.Captured.Load(), "adguard_matched", ks.Matched.Load(),
-				"host_only", ks.HostOnly.Load(), "by_ip", ks.ByIP.Load(),
-				"dropped", ks.Dropped.Load(), "unparsed_frames", cs.Skipped.Load(), "poll_errors", ks.PollErrors.Load())
-		}
-	}
-}
-
-// hostIPs is the set of addresses AdGuard sees for this host's NATed
-// traffic. Unless configured, it is every address on the host's own
-// interfaces, refreshed every five minutes in case DHCP changes it.
-type hostIPs struct {
-	fixed []netip.Addr
-	index *docker.Index
-
-	mu  sync.RWMutex
-	set map[netip.Addr]bool
-}
-
-func newHostIPs(fixed []netip.Addr, index *docker.Index) *hostIPs {
-	h := &hostIPs{fixed: fixed, index: index}
-	h.refresh()
-	return h
-}
-
-func (h *hostIPs) Get() map[netip.Addr]bool {
-	h.mu.RLock()
-	defer h.mu.RUnlock()
-	return h.set
-}
-
-func (h *hostIPs) String() string {
-	var s []string
-	for a := range h.Get() {
-		s = append(s, a.String())
-	}
-	return strings.Join(s, ",")
-}
-
-func (h *hostIPs) refresh() {
-	set := map[netip.Addr]bool{}
-	if len(h.fixed) > 0 {
-		for _, a := range h.fixed {
-			set[a.Unmap()] = true
-		}
-	} else {
-		ifaces, _ := net.Interfaces()
-		for _, ifc := range ifaces {
-			if ifc.Flags&net.FlagLoopback != 0 || h.index.IsBridge(ifc.Name) || strings.HasPrefix(ifc.Name, "veth") {
-				continue
-			}
-			addrs, _ := ifc.Addrs()
-			for _, a := range addrs {
-				p, err := netip.ParsePrefix(a.String())
-				if err != nil || p.Addr().IsLinkLocalUnicast() {
-					continue
-				}
-				set[p.Addr().Unmap()] = true
-			}
-		}
-	}
-	h.mu.Lock()
-	h.set = set
-	h.mu.Unlock()
-}
-
-func (h *hostIPs) Run(ctx context.Context) {
-	if len(h.fixed) > 0 {
-		return
-	}
-	t := time.NewTicker(5 * time.Minute)
-	defer t.Stop()
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case <-t.C:
-			h.refresh()
-		}
-	}
-}
-
-// resolveHost returns the addresses of the host in an AdGuard URL, so the UI
-// can tell which captured queries went somewhere else. An IP is used as is;
-// a hostname is looked up once at startup.
-func resolveHost(ctx context.Context, rawURL string, log *slog.Logger) []string {
-	u, err := url.Parse(rawURL)
-	if err != nil {
-		return nil
-	}
-	host := u.Hostname()
-	if ip, err := netip.ParseAddr(host); err == nil {
-		return []string{ip.Unmap().String()}
-	}
-	addrs, err := net.DefaultResolver.LookupHost(ctx, host)
-	if err != nil {
-		log.Warn("can't resolve AdGuard's hostname; queries sent elsewhere won't be marked", "host", host, "err", err)
-		return nil
-	}
-	return addrs
 }

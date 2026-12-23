@@ -45,6 +45,12 @@ while args:
             s.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
             s.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_TTL, 1)
             s.sendto(b"x", (ip, port)); print("udp", ip, port)
+        elif a == "udpfan":
+            ip, n = args.pop(0), int(args.pop(0))
+            s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            for i in range(n):
+                s.sendto(b"x", (ip, 20000 + i))
+            print("udpfan", n)
         elif a == "udpspray":
             ip, n = args.pop(0), int(args.pop(0))
             s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)

@@ -105,7 +105,7 @@ func run(log *slog.Logger) error {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
-	db, err := store.Open(cfg.DataDir)
+	db, err := store.OpenLog(cfg.DataDir, log.Info)
 	if err != nil {
 		return err
 	}
@@ -166,6 +166,7 @@ func run(log *slog.Logger) error {
 
 			SkipInKernel:  !skips.failed.Load(),
 			KernelSkipped: p.Skipped(),
+			SlowParses:    p.SlowParses(),
 			RemoraSkipped: col.Stats.Skipped.Load(),
 		}
 		host := col.Host()
@@ -201,6 +202,7 @@ func run(log *slog.Logger) error {
 	wg.Go(func() { col.Run(ctx, events) })
 	wg.Go(func() { prune(ctx, db, log) })
 	go read(p, events, log)
+	wg.Go(func() { pollBudgets(ctx, p, events) })
 
 	errc := make(chan error, 2)
 	go func() {
@@ -327,5 +329,40 @@ func (s *skipper) run(ctx context.Context) {
 			s.resolver.Scan()
 			s.sync()
 		}
+	}
+}
+
+// pollBudgets turns the kernel's over-budget counters into Unlisted events
+// every 10 seconds: one per container and protocol, counting the new
+// destinations it sent to past its budget since the last poll.
+func pollBudgets(ctx context.Context, p *probe.Probe, events chan<- probe.Event) {
+	last := p.Overflow()
+	t := time.NewTicker(10 * time.Second)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+		}
+		now := p.Overflow()
+		for cg, o := range now {
+			prev := last[cg]
+			for _, d := range []struct {
+				proto uint8
+				n     uint64
+			}{{probe.TCP, o.TCP - prev.TCP}, {probe.UDP, o.UDP - prev.UDP}} {
+				if d.n == 0 || d.n > o.TCP+o.UDP { // a reset counter would wrap
+					continue
+				}
+				ev := probe.Event{Kind: probe.Unlisted, Time: time.Now(), Cgroup: cg, Proto: d.proto, Count: uint32(min(d.n, 1<<31))}
+				select {
+				case events <- ev:
+				case <-ctx.Done():
+					return
+				}
+			}
+		}
+		last = now
 	}
 }

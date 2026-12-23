@@ -17,6 +17,7 @@ enum ev_type {
 enum counter {
 	CNT_RINGBUF_FULL = 0, /* events lost because userspace fell behind */
 	CNT_SKIPPED = 1,      /* hook runs for containers on the "don't record" list */
+	CNT_SLOW_PARSE = 2,   /* packets whose headers weren't in the linear area */
 	CNT_MAX = 4,
 };
 
@@ -47,6 +48,19 @@ struct data_ev {
 	__u32 len;   /* bytes copied into data */
 	__u32 total; /* payload bytes in the packet */
 	__u8 data[DATA_LEN];
+};
+
+/* Per-container budget for new destinations: BUDGET_COST_NS of credit per
+ * new destination (10 a second), up to BUDGET_MAX_NS of credit (a burst of
+ * 200). Past it, the kernel only counts. */
+#define BUDGET_COST_NS 100000000ULL
+#define BUDGET_MAX_NS (200ULL * BUDGET_COST_NS)
+
+struct budget {
+	__u64 last;
+	__u64 credit;
+	__u64 over_tcp; /* new TCP destinations past the budget, since start */
+	__u64 over_udp;
 };
 
 #endif

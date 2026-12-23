@@ -48,7 +48,7 @@ const (
 
 // Stats are counters for the stats page. Safe to read from any goroutine.
 type Stats struct {
-	Events       [7]atomic.Uint64 // by probe.Kind
+	Events       [7]atomic.Uint64 // by probe.Kind (kernel events only)
 	Unattributed atomic.Uint64    // events whose cgroup matched no container
 	Skipped      atomic.Uint64    // events from "don't record" containers that reached remora
 	Unparsed     atomic.Uint64    // DNS, TLS or HTTP payloads that didn't parse
@@ -307,6 +307,9 @@ func (c *Collector) process(ev probe.Event, src store.Source, owner docker.Owner
 		c.learnHost(ev, owner)
 	}
 	switch ev.Kind {
+	case probe.Unlisted:
+		c.addConn(store.Conn{Source: src, First: ev.Time, Last: ev.Time, Proto: protoName(ev.Proto),
+			Scope: store.ScopeUnlisted, Count: int(ev.Count)})
 	case probe.Connect:
 		c.onConnect(ev, src, owner, id)
 	case probe.TLS:

@@ -39,6 +39,13 @@ nothing else. The kernel runs them only for those processes:
   and bodies are never stored. HTTPS paths are encrypted, so
   HTTPS shows up by hostname only.
 
+Each container may add up to 10 new destinations a second, in bursts of up
+to 200. Past that, the kernel only counts, and remora saves one row per
+container every 10 seconds saying how many destinations it didn't list
+individually. Destinations already listed are counted as usual. This keeps a
+peer-to-peer client or a scanner from flooding the database or the CPU,
+without any setup.
+
 The programs never change or drop traffic. They're attached through BPF links,
 so if remora stops for any reason, the kernel removes them.
 
@@ -131,6 +138,7 @@ one row with a count. Each destination has a type:
 | Docker host | the host itself, when no container serves that port |
 | Docker DNS | `127.0.0.11` |
 | inside | the container's own localhost |
+| not listed | new destinations past the container's budget, counted but not listed one by one |
 
 The default view shows traffic leaving Docker: internet, LAN, Tailscale /
 CGNAT and link-local. The Destination filter picks any other type. The
@@ -151,14 +159,26 @@ first. They take the same parameters as the pages: `container` and `project`
 (repeatable), `cmode` and `pmode` (`only` or `hide`), `showhidden=1`, `q`
 (text search), `scope` (connections only: `external`, `lan`, `cgnat`,
 `link-local`, `multicast`, `broadcast`, `internal`, `host`, `docker-dns`,
-`localhost`, `all`), `range` (`1h`, `24h`, `7d`), `before` (an ID, for
+`localhost`, `unlisted`, `all`), `range` (`1h`, `24h`, `7d`), `before` (an ID, for
 paging) and `limit` (up to 1000).
 
 ## Development
 
 The compiled eBPF program is committed (`internal/probe/remora_bpfel.o`), so
 `go build` needs no clang. After editing `internal/probe/remora.bpf.c`, run
-`go generate ./internal/probe` (needs clang and libbpf headers).
+`go generate ./internal/probe` (needs clang and libbpf headers), then check
+that the kernel accepts it with remora's startup capabilities only, and time
+the packet hooks:
+
+```sh
+go test -c -o /tmp/probe.test ./internal/probe
+docker run --rm --cap-drop ALL --cap-add BPF --cap-add NET_ADMIN -e REMORA_LOADTEST=1 \
+  -v /tmp/probe.test:/t:ro alpine /t -test.run TestLoadWithStartupCaps -test.v
+docker run --rm --privileged -e REMORA_BENCH=1 -v /tmp/probe.test:/t:ro alpine /t -test.run TestHookCost -test.v
+```
+
+The load test matters: the kernel accepts more from a privileged loader, so
+a privileged test can pass while remora itself would be refused.
 
 [`deploy/test/compose.yaml`](deploy/test/compose.yaml) is a self-contained
 test bed: a fake DNS/HTTP/HTTPS server and clients on bridge, host and shared

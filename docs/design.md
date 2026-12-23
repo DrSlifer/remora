@@ -40,9 +40,21 @@ committed, so the image stays `FROM scratch` and builds without clang.
 | `cgroup/connect4`, `connect6` | every TCP connection and connected UDP socket: destination before NAT |
 | `cgroup/sendmsg4`, `sendmsg6` | unconnected UDP: destination, counted in the kernel per destination |
 | `cgroup_skb/egress` | DNS queries, TLS ClientHello hostname (SNI), HTTP request line and `Host` |
-| `cgroup_skb/ingress` | DNS replies, with error code and latency; the port of each TCP socket that receives data without having connected (a server port) |
+| `cgroup_skb/ingress` | DNS replies, with error code and latency; the local port of each TCP SYN, which arrives at a listening socket (a server port) |
 | `cgroup/sock_release` | bytes and duration per connection (build step 2) |
 
+- The packet hooks read headers straight from the packet, at constant
+  offsets (a variable offset into the packet needs `CAP_PERFMON`). IPv4
+  headers with options, and headers outside the linear area, take a slower
+  path through `bpf_skb_load_bytes`. Measured with the kernel's test-run on
+  packets remora ignores: 135–144 ns per run before, 38–52 ns after.
+- Ingress reads one byte of TCP flags and stops for anything but a SYN. UDP
+  sends keep a per-socket note only for port 53 (needed because Docker
+  rewrites `127.0.0.11:53` before the egress hook sees it).
+- Per-container budget for new destinations: 10 a second, bursts of 200.
+  Past it the kernel only counts; remora saves one "not listed individually"
+  row per container and protocol every 10 seconds. Known destinations don't
+  use budget. First version; the user may want to refine it later.
 - Every hook returns 1 ("allow") on every path. Tests cover non-DNS, IPv6,
   truncated and buffer-full traffic.
 - The destination port saved at connect time is used for DNS, because Docker
@@ -120,6 +132,10 @@ committed, so the image stays `FROM scratch` and builds without clang.
   is left alone.
 - History keyed by container name (or the `remora.name` label), so containers
   recreated by updates keep their history.
+- Each container (name, ID, project) is stored once in a `containers` table;
+  rows refer to it by number, and protocol, destination type and name
+  source are small numbers. Measured 58% smaller than text in every row
+  (194 to 81 bytes per row). The first v2 layout converts on first start.
 - Raw connection log kept 7 days, hourly summaries 90 days.
 - Size cap, 2048 MB by default: past it, the oldest raw rows go first, then
   the oldest summaries, and the UI shows a notice.
@@ -164,6 +180,10 @@ committed, so the image stays `FROM scratch` and builds without clang.
    Step 1.5 (2026-12-23, from that run): destination types, Docker-host
    naming, filter checklists, the settings page with hide and don't record,
    unmasked paging keys.
+   Step 1.6 (2026-12-23, from the full hour: 42.5 s of hook CPU in ~70 min,
+   about 1% of a core, and 176 MB of database): direct header reads,
+   SYN-only server ports, DNS-only socket notes, the per-container budget,
+   and the smaller database layout.
 2. Flags, bytes per connection, UDP counts (drain the kernel's per-destination
    counters; today a destination is reported at most once per 30 s, so UDP
    counts are low), hourly summaries, the size cap, retention and MaxMind on

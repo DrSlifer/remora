@@ -13,6 +13,14 @@ import (
 	"github.com/cilium/ebpf"
 )
 
+type remoraBudget struct {
+	_       structs.HostLayout
+	Last    uint64
+	Credit  uint64
+	OverTcp uint64
+	OverUdp uint64
+}
+
 type remoraConnEv struct {
 	_      structs.HostLayout
 	Ts     uint64
@@ -63,6 +71,7 @@ type remoraSkInfo struct {
 //
 // Used for safe lookups in a Collection or CollectionSpec.
 const (
+	remoraMapBudgets      = "budgets"
 	remoraMapCounters     = "counters"
 	remoraMapEvents       = "events"
 	remoraMapSeen         = "seen"
@@ -74,6 +83,7 @@ const (
 	remoraProgIngress     = "ingress"
 	remoraProgSendmsg4    = "sendmsg4"
 	remoraProgSendmsg6    = "sendmsg6"
+	remoraVarUnusedBudget = "unused_budget"
 	remoraVarUnusedConnEv = "unused_conn_ev"
 	remoraVarUnusedDataEv = "unused_data_ev"
 )
@@ -132,6 +142,7 @@ type remoraProgramSpecs struct {
 //
 // It can be passed ebpf.CollectionSpec.Assign.
 type remoraMapSpecs struct {
+	Budgets  *ebpf.MapSpec `ebpf:"budgets"`
 	Counters *ebpf.MapSpec `ebpf:"counters"`
 	Events   *ebpf.MapSpec `ebpf:"events"`
 	Seen     *ebpf.MapSpec `ebpf:"seen"`
@@ -143,6 +154,7 @@ type remoraMapSpecs struct {
 //
 // It can be passed ebpf.CollectionSpec.Assign.
 type remoraVariableSpecs struct {
+	UnusedBudget *ebpf.VariableSpec `ebpf:"unused_budget"`
 	UnusedConnEv *ebpf.VariableSpec `ebpf:"unused_conn_ev"`
 	UnusedDataEv *ebpf.VariableSpec `ebpf:"unused_data_ev"`
 }
@@ -167,6 +179,7 @@ func (o *remoraObjects) Close() error {
 //
 // It can be passed to loadRemoraObjects or ebpf.CollectionSpec.LoadAndAssign.
 type remoraMaps struct {
+	Budgets  *ebpf.Map `ebpf:"budgets"`
 	Counters *ebpf.Map `ebpf:"counters"`
 	Events   *ebpf.Map `ebpf:"events"`
 	Seen     *ebpf.Map `ebpf:"seen"`
@@ -176,6 +189,7 @@ type remoraMaps struct {
 
 func (m *remoraMaps) Close() error {
 	return _RemoraClose(
+		m.Budgets,
 		m.Counters,
 		m.Events,
 		m.Seen,
@@ -188,6 +202,7 @@ func (m *remoraMaps) Close() error {
 //
 // It can be passed to loadRemoraObjects or ebpf.CollectionSpec.LoadAndAssign.
 type remoraVariables struct {
+	UnusedBudget *ebpf.Variable `ebpf:"unused_budget"`
 	UnusedConnEv *ebpf.Variable `ebpf:"unused_conn_ev"`
 	UnusedDataEv *ebpf.Variable `ebpf:"unused_data_ev"`
 }

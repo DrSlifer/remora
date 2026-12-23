@@ -6,4 +6,4 @@ package probe
 // building remora needs no clang. Regenerate after editing remora.bpf.c with
 // `go generate ./internal/probe` (needs clang, libbpf headers and Linux UAPI
 // headers).
-//go:generate go run github.com/cilium/ebpf/cmd/bpf2go -cc clang -cflags "-O2 -g -Wall -Werror -mcpu=v3" -target bpfel -type conn_ev -type data_ev remora remora.bpf.c
+//go:generate go run github.com/cilium/ebpf/cmd/bpf2go -cc clang -cflags "-O2 -g -Wall -Werror -mcpu=v3" -target bpfel -type conn_ev -type data_ev -type budget remora remora.bpf.c

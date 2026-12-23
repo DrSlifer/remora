@@ -329,3 +329,18 @@ func TestAddressTypesAndDockerHost(t *testing.T) {
 		t.Errorf("host view = %+v", h)
 	}
 }
+
+func TestUnlistedRows(t *testing.T) {
+	sink := &fakeSink{}
+	c := &Collector{Cgroups: fakeCgroups{1: "q"}, Docker: fakeDocker{byID: map[string]docker.Owner{"q": {ContainerID: "q", Label: "qbittorrent"}}},
+		Sink: sink, Log: slog.New(slog.NewTextHandler(io.Discard, nil))}
+	clock := time.Unix(1_800_000_000, 0)
+	c.now = func() time.Time { return clock }
+	c.init()
+	c.handle(context.Background(), probe.Event{Kind: probe.Unlisted, Time: clock, Cgroup: 1, Proto: probe.UDP, Count: 5820})
+	c.flush(context.Background())
+	b := sink.all()
+	if len(b.Conns) != 1 || b.Conns[0].Scope != store.ScopeUnlisted || b.Conns[0].Count != 5820 || b.Conns[0].Proto != "udp" || b.Conns[0].Container != "qbittorrent" {
+		t.Fatalf("conns = %+v", b.Conns)
+	}
+}

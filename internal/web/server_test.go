@@ -92,7 +92,7 @@ func TestPages(t *testing.T) {
 	if strings.Contains(body, "<script>x</script>") {
 		t.Fatal("container name not escaped")
 	}
-	if !slices.Equal(st.last.Scopes, []string{store.ScopeExternal, store.ScopeLAN, store.ScopeCGNAT, store.ScopeLinkLocal}) {
+	if !slices.Equal(st.last.Scopes, []string{store.ScopeExternal, store.ScopeLAN, store.ScopeCGNAT, store.ScopeLinkLocal, store.ScopeUnlisted}) {
 		t.Fatalf("default scopes = %v", st.last.Scopes)
 	}
 	get(t, s, "/?scope=all")
@@ -100,7 +100,7 @@ func TestPages(t *testing.T) {
 		t.Fatalf("all scopes = %v", st.last.Scopes)
 	}
 	get(t, s, "/?scope=bogus")
-	if len(st.last.Scopes) != 4 {
+	if len(st.last.Scopes) != 5 {
 		t.Fatal("unknown scope should fall back to the default")
 	}
 	if rec := get(t, s, "/dns"); rec.Code != 200 || !strings.Contains(rec.Body.String(), "asked Docker DNS") {

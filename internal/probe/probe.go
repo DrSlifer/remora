@@ -26,7 +26,12 @@ const (
 	DNSReply Kind = 3 // incoming UDP from port 53
 	TLS      Kind = 4 // first TLS ClientHello on a TCP socket
 	HTTP     Kind = 5 // outgoing TCP payload starting with an HTTP method
-	Serve    Kind = 6 // a TCP socket that never connected received data: a server port
+	Serve    Kind = 6 // a SYN arrived at a listening socket: a server port
+
+	// Unlisted is not a kernel event: remora makes it from the budget
+	// counters. Count is how many new destinations went past the
+	// container's budget since the last one.
+	Unlisted Kind = 100
 )
 
 func (k Kind) String() string {
@@ -43,6 +48,8 @@ func (k Kind) String() string {
 		return "http"
 	case Serve:
 		return "serve"
+	case Unlisted:
+		return "unlisted"
 	}
 	return fmt.Sprintf("kind%d", uint32(k))
 }
@@ -251,6 +258,28 @@ func (p *Probe) RingbufFull() uint64 { return p.counter(0) }
 // Skipped returns how many hook runs ended early because the container is
 // on the "don't record" list.
 func (p *Probe) Skipped() uint64 { return p.counter(1) }
+
+// SlowParses returns how many packets had headers outside the packet's
+// linear area, so the hooks read them the slower way.
+func (p *Probe) SlowParses() uint64 { return p.counter(2) }
+
+// Over is how many new destinations a container sent to past its budget,
+// since remora started.
+type Over struct{ TCP, UDP uint64 }
+
+// Overflow returns the budget counters by cgroup ID.
+func (p *Probe) Overflow() map[uint64]Over {
+	out := map[uint64]Over{}
+	var k uint64
+	var v remoraBudget
+	it := p.objs.Budgets.Iterate()
+	for it.Next(&k, &v) {
+		if v.OverTcp > 0 || v.OverUdp > 0 {
+			out[k] = Over{TCP: v.OverTcp, UDP: v.OverUdp}
+		}
+	}
+	return out
+}
 
 // SetSkip makes the hooks ignore exactly these cgroup IDs. It works after
 // remora has dropped its capabilities on Linux 6.5 and newer, where only

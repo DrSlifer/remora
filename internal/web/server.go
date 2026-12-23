@@ -55,6 +55,7 @@ type Status struct {
 	// record" table and remora filters those containers itself.
 	SkipInKernel  bool
 	KernelSkipped uint64 // hook runs that ended early for "don't record" containers
+	SlowParses    uint64 // packets whose headers had to be read the slower way
 	RemoraSkipped uint64 // events from those containers that reached remora anyway
 	HostAddrs     []string
 	Listeners     []HostListener
@@ -102,13 +103,14 @@ var scopeOpts = []option{
 	{store.ScopeHost, "Docker host"},
 	{store.ScopeDockerDNS, "Docker DNS"},
 	{store.ScopeLocalhost, "Inside the container"},
+	{store.ScopeUnlisted, "Not listed individually"},
 	{"all", "Everywhere"},
 }
 
 func scopesFor(v string) []string {
 	switch v {
 	case "":
-		return []string{store.ScopeExternal, store.ScopeLAN, store.ScopeCGNAT, store.ScopeLinkLocal}
+		return []string{store.ScopeExternal, store.ScopeLAN, store.ScopeCGNAT, store.ScopeLinkLocal, store.ScopeUnlisted}
 	case "all":
 		return nil
 	}
@@ -639,6 +641,8 @@ func scopeText(scope string) string {
 		return "multicast"
 	case store.ScopeBroadcast:
 		return "broadcast"
+	case store.ScopeUnlisted:
+		return "not listed"
 	}
 	return scope
 }

@@ -20,6 +20,7 @@
       <tr><td>Lost because remora fell behind</td><td class="num">{{.Status.RingbufFull}}</td></tr>
       <tr><td>From a cgroup remora couldn't match to a container</td><td class="num">{{.Status.Unattributed}}</td></tr>
       <tr><td>Batches that failed to save</td><td class="num">{{.Status.WriteErrors}}</td></tr>
+      <tr><td>Packets whose headers were read the slower way</td><td class="num">{{.Status.SlowParses}}</td></tr>
     </tbody>
   </table>
 
